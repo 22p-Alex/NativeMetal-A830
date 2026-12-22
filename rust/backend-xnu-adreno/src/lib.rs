@@ -604,8 +604,15 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         }
 
         if direct {
-            let allowed = params_flags::HOST_IMPORT | params_flags::SUBMIT_MANIFEST | params_flags::STATUS_PAGE;
-            if params.flags & !allowed != 0 || params.flags & params_flags::SUBMIT_MANIFEST == 0 {
+            // Stock PianoA830 ABI v2 (Y900 Phase 1) advertises HOST_IMPORT (1) |
+            // NativeAdrenoParamsGpuPrivate (4 = MEMORY_PRESSURE bit) without SUBMIT_MANIFEST /
+            // STATUS_PAGE yet. Allow those flags and fall back cleanly to Method 5 SUBMIT +
+            // Method 6 WaitFence when SUBMIT_MANIFEST / STATUS_PAGE are absent.
+            let allowed = params_flags::HOST_IMPORT
+                | params_flags::MEMORY_PRESSURE
+                | params_flags::SUBMIT_MANIFEST
+                | params_flags::STATUS_PAGE;
+            if params.flags & !allowed != 0 {
                 return Err(XnuAdrenoError::AbiMismatch("expected PianoA830 native query flags"));
             }
         }
@@ -1030,11 +1037,17 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             && Self::skip_wc_import_maint_enabled()
     }
 
+    #[inline]
+    fn memory_pressure_active(&self) -> bool {
+        // On PianoA830 (a830_direct), bit 2 (4) is NativeAdrenoParamsGpuPrivate, not MEMORY_PRESSURE.
+        !self.transport.a830_direct() && (self.params.flags & params_flags::MEMORY_PRESSURE) != 0
+    }
+
     pub fn has_memory_pressure(&mut self) -> Result<bool, XnuAdrenoError> {
         let mut p = NativeAdrenoAbiParams::default();
         self.transport.call_tunnel(method::QUERY, &[], as_bytes_mut(&mut p))?;
         self.params = p;
-        let pressure = (p.flags & params_flags::MEMORY_PRESSURE) != 0;
+        let pressure = self.memory_pressure_active();
         if pressure {
             self.purge_ib_pool();
         }
@@ -1213,7 +1226,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 return false;
             }
         }
-        if (self.params.flags & params_flags::MEMORY_PRESSURE) != 0 {
+        if self.memory_pressure_active() {
             return false;
         }
         if self.iova_alloc.free_bytes() < PM4_RING_MIN_FREE_IOVA {
@@ -1633,7 +1646,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             return;
         }
         self.retry_quarantined_ibs();
-        let pressure = (self.params.flags & params_flags::MEMORY_PRESSURE) != 0;
+        let pressure = self.memory_pressure_active();
         let mut remaining = VecDeque::with_capacity(self.pending_ibs.len());
         while let Some(ib) = self.pending_ibs.pop_front() {
             let retired = ib.as_generation == self.address_space_generation
@@ -1883,6 +1896,10 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     }
 
     pub fn set_priority(&mut self, foreground: u32, background: u32) -> Result<(), XnuAdrenoError> {
+        // On stock PianoA830 (Y900 Phase 1, without SUBMIT_MANIFEST), Method 17 is DisplayHold.
+        if self.transport.a830_direct() && (self.params.flags & params_flags::SUBMIT_MANIFEST) == 0 {
+            return Ok(());
+        }
         let req = NativeAdrenoAbiPriority {
             foreground,
             background,
@@ -3448,7 +3465,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
             self.purge_pm4_ring(true);
         }
         let mut remaining = VecDeque::with_capacity(self.pending_ibs.len());
-        let pressure = (self.params.flags & params_flags::MEMORY_PRESSURE) != 0;
+        let pressure = self.memory_pressure_active();
         while let Some(ib) = self.pending_ibs.pop_front() {
             if ib.as_generation < self.address_space_generation {
                 // Stale-generation IB from before a GPU fault/suspend: retire without pooling.

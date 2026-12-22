@@ -3283,7 +3283,8 @@ static inline uint64_t nm_v2_iosurface_idle_ttl_ns(void) {
 static inline uint64_t nm_v2_iosurface_evicting_headroom_bytes(void) {
     return nm_v2_is_window_server_proc() ? (32ULL * 1024ULL * 1024ULL) : (16ULL * 1024ULL * 1024ULL);
 }
-static constexpr uint64_t kNMV2IoSurfaceIdleMaxSingleBytes = 64ULL * 1024ULL * 1024ULL;
+// Y900 3840x2560 FP16 scanout/layer IOSurface is 75.00 MiB (> 64 MiB default); raise to 96 MiB.
+static constexpr uint64_t kNMV2IoSurfaceIdleMaxSingleBytes = 96ULL * 1024ULL * 1024ULL;
 static inline NSUInteger nm_v2_pipeline_cache_max_entries(void) {
     return nm_v2_is_window_server_proc() ? 256u : 128u;
 }
