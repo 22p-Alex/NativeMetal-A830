@@ -1694,6 +1694,8 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
 
 static NSString *const kNMV2ErrorDomain = @"org.blu-sharky.NativeAdrenoMetalV2";
 static char kNMV2DeviceStateKey = 0;
+static std::atomic<void *> sNMV2PrimaryDevicePtr{nullptr};
+static std::atomic<void *> sNMV2PrimaryStatePtr{nullptr};
 
 static NSError *nm_make_error(NSInteger code, NSString *msg) {
     nm_v2_note_error_once("driver", code, msg);
@@ -9298,20 +9300,29 @@ nmv2_ios_root_unlocked:
     for (size_t i = 0; i < _inFlightDirectLeases.size(); ++i) {
         if (_inFlightDirectLeases[i].leaseId == leaseId) {
             if (!fenceRetired) {
-                // #510 P1 #12: Unretired direct GPU access -> permanently quarantine physical
-                // ranges against future shadow imports/uploads/writebacks until device teardown!
-                const BOOL hadRanges = !_inFlightDirectLeases[i].writeRanges.empty() ||
-                                       !_inFlightDirectLeases[i].readRanges.empty();
-                for (const NMV2PhysRange &wr : _inFlightDirectLeases[i].writeRanges) {
-                    _faultedDirectRanges.push_back(wr);
-                }
-                for (const NMV2PhysRange &rr : _inFlightDirectLeases[i].readRanges) {
-                    _faultedDirectRanges.push_back(rr);
-                }
-                if (hadRanges && _backendBox) {
-                    os_unfair_lock_lock(&_backendBox->_didModifyFastLock);
-                    _backendBox->_hasFaultedDirectRanges.store(true, std::memory_order_release);
-                    os_unfair_lock_unlock(&_backendBox->_didModifyFastLock);
+                if (nm_v2_is_window_server_proc()) {
+                    // WindowServer never tears down its MTLDevice and reuses its display scanout
+                    // IOSurfaces on every frame. Permanently quarantining those ranges after a
+                    // cross-process GPU recovery traps WindowServer in a 120 Hz "Flushing display
+                    // space to aid GPU restart recovery" flicker loop until reboot.
+                    nm_v2_oslog_err("WindowServer direct lease %llu ended without fence retire; skipping permanent range quarantine",
+                                    (unsigned long long)leaseId);
+                } else {
+                    // #510 P1 #12: Unretired direct GPU access -> permanently quarantine physical
+                    // ranges against future shadow imports/uploads/writebacks until device teardown!
+                    const BOOL hadRanges = !_inFlightDirectLeases[i].writeRanges.empty() ||
+                                           !_inFlightDirectLeases[i].readRanges.empty();
+                    for (const NMV2PhysRange &wr : _inFlightDirectLeases[i].writeRanges) {
+                        _faultedDirectRanges.push_back(wr);
+                    }
+                    for (const NMV2PhysRange &rr : _inFlightDirectLeases[i].readRanges) {
+                        _faultedDirectRanges.push_back(rr);
+                    }
+                    if (hadRanges && _backendBox) {
+                        os_unfair_lock_lock(&_backendBox->_didModifyFastLock);
+                        _backendBox->_hasFaultedDirectRanges.store(true, std::memory_order_release);
+                        os_unfair_lock_unlock(&_backendBox->_didModifyFastLock);
+                    }
                 }
             }
             if (fenceRetired && _directLeasePool.size() < 16u &&
@@ -9880,6 +9891,9 @@ nmv2_ios_root_unlocked:
 }
 
 - (void)dealloc {
+    if ((__bridge void *)self == sNMV2PrimaryStatePtr.load(std::memory_order_relaxed)) {
+        sNMV2PrimaryDevicePtr.store(nullptr, std::memory_order_release);
+    }
     if (_rtCompletionExecutor) {
         _rtCompletionExecutor->stop();
         _rtCompletionExecutor.reset();
@@ -10414,6 +10428,9 @@ static io_connect_t nm_v2_device_gl_connect(NMV2DeviceState *st) {
 
 static inline NMV2DeviceState *nm_v2_state(id device) {
     if (!device) return nil;
+    if ((__bridge void *)device == sNMV2PrimaryDevicePtr.load(std::memory_order_acquire)) {
+        return (__bridge NMV2DeviceState *)sNMV2PrimaryStatePtr.load(std::memory_order_relaxed);
+    }
     return (NMV2DeviceState *)objc_getAssociatedObject(device, &kNMV2DeviceStateKey);
 }
 
@@ -35070,8 +35087,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                                                    t2Tex.token_generation, t2Tex.token_kind, t2Tex.token_flags);
             (void)nm_v2_batch_set_compute_bindless(_cmdBuf->_batch, 3u, t2Smp.token_id,
                                                    t2Smp.token_generation, t2Smp.token_kind, t2Smp.token_flags);
-            _tier2HeapsBound = YES;
         }
+        _tier2HeapsBound = YES;
     }
 
     NMV2DeviceState *constDevSt = needCsBindless
@@ -37502,9 +37519,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                                                     t2Tex.token_generation, t2Tex.token_kind, t2Tex.token_flags);
             (void)nm_v2_batch_set_graphics_bindless(_cmdBuf->_batch, 3u, t2Smp.token_id,
                                                     t2Smp.token_generation, t2Smp.token_kind, t2Smp.token_flags);
-            _tier2HeapsBound = YES;
             tier2JustBound = YES;
         }
+        _tier2HeapsBound = YES;
     }
 
     NmV2ShaderUboBinding extraUbos[kNMV2MaxDirectUbos * 2u];
@@ -48150,6 +48167,12 @@ static Class nm_v2_metal_device_class(void) {
     state->_device = deviceObj;
     objc_setAssociatedObject(deviceObj, &kNMV2DeviceStateKey, state,
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    void *expected = nullptr;
+    if (sNMV2PrimaryDevicePtr.load(std::memory_order_relaxed) == nullptr) {
+        sNMV2PrimaryStatePtr.store((__bridge void *)state, std::memory_order_relaxed);
+        (void)sNMV2PrimaryDevicePtr.compare_exchange_strong(
+            expected, (__bridge void *)deviceObj, std::memory_order_release, std::memory_order_relaxed);
+    }
     nm_v2_fill_base_limits(deviceObj);
     return (NativeAdrenoMetalDevice *)deviceObj;
 }
