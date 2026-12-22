@@ -1282,7 +1282,22 @@ void test_sysmem_first(uint32_t sf_mode) {
          {false, false, false}, true},
         {"A830 linear 3392x2400 9 draws", kA830, 0, {G, 3392, 2400, 9, L}, false, {false, true, true},
          {false, false, false}, false},
+        // Y900 A830 Phase 2 hybrid GMEM retention: unscissored >=2MP linear Clear multi-draw (<=4 tiles)
+        // stays in GMEM in mode 1 (unless NATIVE_METAL_A830_LINEAR_CLEAR_GMEM=0), while scissored,
+        // single-draw, depth, Load, and mode 2 stay SYSMEM.
+        {"A830 linear 3840x2560 4d Clear", kA830, 0, {G, 3840, 2560, 4, NM_LOAD_ACTION_CLEAR}, false,
+         {false, false, true}, {false, false, false}, false},
+        {"A830 linear 3840x2560 4d Clr sc", kA830, 0, {G, 3840, 2560, 4, NM_LOAD_ACTION_CLEAR}, true,
+         {false, true, true}, {false, false, false}, false},
+        {"A830 linear 3840x2560 1d Clear", kA830, 0, {G, 3840, 2560, 1, NM_LOAD_ACTION_CLEAR}, false,
+         {false, true, true}, {false, false, false}, false},
+        {"A830 linear 1920x1280 4d Clr+DS", kA830, 0, {G, 1920, 1280, 4, NM_LOAD_ACTION_CLEAR, false, true}, false,
+         {false, true, true}, {false, false, false}, false},
     };
+    const bool a830_lcg_off = []() {
+        const char *e = std::getenv("NATIVE_METAL_A830_LINEAR_CLEAR_GMEM");
+        return e && e[0] == '0' && e[1] == '\0';
+    }();
     for (const auto &k : cases) {
         nm_pm4_a8xx_reset_pass_emit_stats();
         std::vector<uint32_t> words;
@@ -1295,7 +1310,8 @@ void test_sysmem_first(uint32_t sf_mode) {
         nm_pm4_a8xx_get_pass_emit_stats(&ps);
         NmPm4A840SysmemFirstStats sf{};
         nm_pm4_a8xx_get_a840_sysmem_first(&sf);
-        const bool first = k.want_first[sf_mode];
+        const bool is_a830_lcg_case = std::strcmp(k.name, "A830 linear 3840x2560 4d Clear") == 0;
+        const bool first = (is_a830_lcg_case && a830_lcg_off && sf_mode == 1u) ? true : k.want_first[sf_mode];
         const bool scis = k.want_scis[sf_mode];
         const bool sysmem = first || k.asked_sysmem;
         CHECK(sf.mode == sf_mode && sf.passes == (first ? 1u : 0u) && sf.scissor_gmem == (scis ? 1u : 0u) &&

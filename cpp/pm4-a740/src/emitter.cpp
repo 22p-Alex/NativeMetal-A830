@@ -164,6 +164,19 @@ static bool a830_fb_sysmem_enabled() {
     return on;
 }
 
+// Y900 A830 Phase 2 hybrid GMEM retention: on 12 MiB GMEM A830, unscissored colour-only multi-draw
+// Clear/DontCare passes into large (>=2 MP) linear targets (e.g. 3840x2560 BGRA8 scanout IOSurface)
+// fit in <=4 tiles and run 2.6x-3.7x faster on-chip than SYSMEM (4FS: 8.54->3.26 ms, 8FS: 15.72->4.20 ms),
+// while scissored drags, Load passes, UBWC4 targets, depth passes, and single-draw passes stay SYSMEM.
+// NATIVE_METAL_A830_LINEAR_CLEAR_GMEM=0 disables this retention for A/B against upstream sysmem-first.
+static bool a830_linear_clear_gmem_enabled() {
+    static const bool on = []() {
+        const char *e = std::getenv("NATIVE_METAL_A830_LINEAR_CLEAR_GMEM");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }();
+    return on;
+}
+
 // Passes the sysmem-first rule took (not those the compositor or small-pass rule took first), and scissored passes
 // it would take with NATIVE_METAL_A840_SYSMEM_FIRST=2 but left in GMEM (counted in every mode except 0, so the line
 // says how much GMEM work the scissored passes still are).
@@ -2763,16 +2776,33 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     // passes on A830 too unless NATIVE_METAL_A840_SYSMEM_FIRST=1 is explicitly set.
                                     const bool a830_chip = limits.chip_id == NM_ADRENO830_CHIP_ID ||
                                                            limits.chip_id == NM_ADRENO830_CHIP_ID_KGSL;
+                                    bool a830_large_linear_clear_gmem =
+                                        a830_chip &&
+                                        a840_sysmem_first_mode() == 1u &&
+                                        a830_linear_clear_gmem_enabled() &&
+                                        !has_scissor_cmd &&
+                                        !rp.has_depth_stencil &&
+                                        early_draw_count >= 2u &&
+                                        plan.total_tiles <= 4u &&
+                                        static_cast<uint64_t>(rp.render_width) * rp.render_height >= 2000000ULL;
+                                    for (uint32_t k = 0; k < rp.color_count && a830_large_linear_clear_gmem; ++k) {
+                                        const auto &att = rp.colors[k];
+                                        if (att.pixel_format == NM_FMT_NONE) continue;
+                                        a830_large_linear_clear_gmem =
+                                            att.layout == NM_LAYOUT_LINEAR &&
+                                            att.va != 0ULL &&
+                                            att.load_action != NM_LOAD_ACTION_LOAD;
+                                    }
                                     static const bool sExplicitMode1 = []() {
                                         const char *e = std::getenv("NATIVE_METAL_A840_SYSMEM_FIRST");
                                         return e && e[0] == '1' && e[1] == '\0';
                                     }();
                                     const bool take_scissored =
                                         a840_sysmem_first_mode() == 2u || (a830_chip && !sExplicitMode1);
-                                    if (!has_scissor_cmd || take_scissored) {
+                                    if (!a830_large_linear_clear_gmem && (!has_scissor_cmd || take_scissored)) {
                                         batch_a840_sysmem_first += 1ULL;
                                         rp.render_mode = NM_RENDER_MODE_SYSMEM;
-                                    } else {
+                                    } else if (has_scissor_cmd && !take_scissored) {
                                         batch_a840_scissor_gmem += 1ULL;
                                     }
                                 } else
