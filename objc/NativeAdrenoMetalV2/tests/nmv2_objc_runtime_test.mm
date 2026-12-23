@@ -5119,6 +5119,8 @@ static void test_r16_device_status_poll_restart_and_fault(id<MTLDevice> dev) {
 }
 
 extern "C" uint64_t nm_v2_diag_ycbcr_alt_alloc_count(void);
+extern "C" size_t nm_v2_diag_ycbcr_retired_ring_size(id<MTLTexture> tex);
+extern "C" uint64_t nm_v2_diag_ycbcr_active_gpu_rid(id<MTLTexture> tex);
 
 static void test_wave_e1_command_queue_max_cb_backpressure(id<MTLDevice> dev) {
     id<MTLCommandQueue> q = [dev newCommandQueueWithMaxCommandBufferCount:1];
@@ -5379,8 +5381,8 @@ static void test_wave_e1_ycbcr_lazy_double_buffer_isolation(id<MTLDevice> dev) {
         bindInRenderPass(cbB, ycbcrTex);
         assert(nm_v2_diag_ycbcr_alt_alloc_count() == alt0 + 1ULL);
 
-        // Encoding into ArgumentEncoder on the same frame must report Slot 1's distinct gpuResourceID.
-        const uint64_t ridSlot1 = encodeArgRid();
+        // Active slot must now report Slot 1's distinct gpuResourceID without mutating argEncoded.
+        const uint64_t ridSlot1 = nm_v2_diag_ycbcr_active_gpu_rid(ycbcrTex);
         assert(ridSlot1 != 0ULL && ridSlot1 != slot0Rid);
 
         [cbA commit];
@@ -5400,24 +5402,57 @@ static void test_wave_e1_ycbcr_lazy_double_buffer_isolation(id<MTLDevice> dev) {
         id<MTLCommandBuffer> cbWait = [q1 commandBuffer];
         [cbWait encodeWaitForEvent:ev value:1];
         bindInRenderPass(cbWait, ycbcrTex);
+        const uint64_t ridWait = nm_v2_diag_ycbcr_active_gpu_rid(ycbcrTex);
         [cbWait commit];
         // Wait briefly so cbWait enters _readyToSubmit / _pendingEventWaitSubmitCount > 0.
         usleep(10000);
 
-        // Remember which slot cbWait is holding (via same-frame non-refresh arg encode? No, avoid mutating argEncoded;
-        // just verify cbNext does NOT block and switches slots when surf updates!).
         nmv2_test_fill_nv12(surf, 0x66, 0x80);
         id<MTLCommandBuffer> cbNext = [q1 commandBuffer];
         bindInRenderPass(cbNext, ycbcrTex);
-        // Must have reached here immediately without blocking on `ev`!
-        const uint64_t ridAfterWait = encodeArgRid();
-        assert(ridAfterWait != 0ULL);
+        // Must have reached here immediately without blocking on `ev` and switched slots!
+        const uint64_t ridAfterWait = nm_v2_diag_ycbcr_active_gpu_rid(ycbcrTex);
+        assert(ridAfterWait != 0ULL && ridAfterWait != ridWait);
         ev.signaledValue = 1;
         [cbNext commit];
         [cbWait waitUntilCompleted];
         [cbNext waitUntilCompleted];
         assert(cbWait.status == MTLCommandBufferStatusCompleted && cbWait.error == nil);
         assert(cbNext.status == MTLCommandBufferStatusCompleted && cbNext.error == nil);
+    }
+
+    // Subtest E (Triple conflict): 3 simultaneous uncommitted CBs on 3 distinct frames must each
+    // receive an isolated backing texture (allocates fresh Slot 1 on the 3rd conflict; earlier
+    // Slot 1 stays strongly retained by cb2 until completion).
+    {
+        const uint64_t altBeforeTriple = nm_v2_diag_ycbcr_alt_alloc_count();
+        nmv2_test_fill_nv12(surf, 0x91, 0x80);
+        id<MTLCommandBuffer> cb1 = [q1 commandBuffer];
+        bindInRenderPass(cb1, ycbcrTex);
+        const uint64_t rid1 = nm_v2_diag_ycbcr_active_gpu_rid(ycbcrTex);
+
+        nmv2_test_fill_nv12(surf, 0x92, 0x80);
+        id<MTLCommandBuffer> cb2 = [q2 commandBuffer];
+        bindInRenderPass(cb2, ycbcrTex);
+        const uint64_t rid2 = nm_v2_diag_ycbcr_active_gpu_rid(ycbcrTex);
+
+        nmv2_test_fill_nv12(surf, 0x93, 0x80);
+        id<MTLCommandBuffer> cb3 = [q1 commandBuffer];
+        bindInRenderPass(cb3, ycbcrTex);
+        const uint64_t rid3 = nm_v2_diag_ycbcr_active_gpu_rid(ycbcrTex);
+
+        assert(rid1 != rid2 && rid2 != rid3 && rid1 != rid3);
+        assert(nm_v2_diag_ycbcr_alt_alloc_count() == altBeforeTriple + 1ULL);
+
+        [cb1 commit];
+        [cb2 commit];
+        [cb3 commit];
+        [cb1 waitUntilCompleted];
+        [cb2 waitUntilCompleted];
+        [cb3 waitUntilCompleted];
+        assert(cb1.status == MTLCommandBufferStatusCompleted && cb1.error == nil);
+        assert(cb2.status == MTLCommandBufferStatusCompleted && cb2.error == nil);
+        assert(cb3.status == MTLCommandBufferStatusCompleted && cb3.error == nil);
     }
 
     // Subtest D (New Finding 1): ArgumentEncoder (curCb == nil) refresh while an uncommitted CB
@@ -5437,38 +5472,68 @@ static void test_wave_e1_ycbcr_lazy_double_buffer_isolation(id<MTLDevice> dev) {
         assert(cbHold.status == MTLCommandBufferStatusCompleted && cbHold.error == nil);
     }
 
-    // Subtest E (Triple conflict): 3 simultaneous uncommitted CBs on 3 distinct frames must each
-    // receive an isolated backing texture (allocates fresh Slot 1 on the 3rd conflict; earlier
-    // Slot 1 stays strongly retained by cb2 until completion).
+    // Subtest F (MTLArgumentEncoder 3+ consecutive frames):
+    //   1) Frame 3 must NOT overwrite Slot 0 while Slot 0 still has argEncoded == true.
+    //   2) Replacing Slot 1 on Frame 3 retires the previous argEncoded Slot 1 into the bounded
+    //      FIFO retirement ring so its gpuResourceID does not dangle.
+    //   3) Pushing 10 consecutive ArgumentEncoder frames caps the retirement ring at 4 pairs
+    //      and recycles aged ring entries with ZERO steady-state allocations after Frame 6.
     {
-        const uint64_t altBeforeTriple = nm_v2_diag_ycbcr_alt_alloc_count();
-        nmv2_test_fill_nv12(surf, 0x91, 0x80);
-        id<MTLCommandBuffer> cb1 = [q1 commandBuffer];
-        bindInRenderPass(cb1, ycbcrTex);
-        const uint64_t rid1 = encodeArgRid();
+        IOSurfaceRef surfArg = nmv2_test_create_nv12_surface(64, 64);
+        assert(surfArg != nullptr);
+        nmv2_test_fill_nv12(surfArg, 0xA1, 0x80);
+        id<MTLTexture> argYcbcrTex = [dev newTextureWithDescriptor:td iosurface:surfArg plane:0];
+        assert(argYcbcrTex != nil);
 
-        nmv2_test_fill_nv12(surf, 0x92, 0x80);
-        id<MTLCommandBuffer> cb2 = [q2 commandBuffer];
-        bindInRenderPass(cb2, ycbcrTex);
-        const uint64_t rid2 = encodeArgRid();
+        auto encodeArgRidFor = [&](id<MTLTexture> t) -> uint64_t {
+            [argEnc setArgumentBuffer:argBuf offset:0];
+            [argEnc setTexture:t atIndex:0];
+            return *(const uint64_t *)[argBuf contents];
+        };
 
-        nmv2_test_fill_nv12(surf, 0x93, 0x80);
-        id<MTLCommandBuffer> cb3 = [q1 commandBuffer];
-        bindInRenderPass(cb3, ycbcrTex);
-        const uint64_t rid3 = encodeArgRid();
+        const uint64_t altStart = nm_v2_diag_ycbcr_alt_alloc_count();
+        const uint64_t rid1 = encodeArgRidFor(argYcbcrTex);
+        assert(rid1 != 0ULL);
+        assert(nm_v2_diag_ycbcr_alt_alloc_count() == altStart);
+        assert(nm_v2_diag_ycbcr_retired_ring_size(argYcbcrTex) == 0u);
 
-        assert(rid1 != rid2 && rid2 != rid3 && rid1 != rid3);
-        assert(nm_v2_diag_ycbcr_alt_alloc_count() == altBeforeTriple + 1ULL);
+        // Frame 2: Slot 0 has argEncoded=true -> allocates Slot 1.
+        nmv2_test_fill_nv12(surfArg, 0xA2, 0x80);
+        const uint64_t rid2 = encodeArgRidFor(argYcbcrTex);
+        assert(rid2 != 0ULL && rid2 != rid1);
+        assert(nm_v2_diag_ycbcr_alt_alloc_count() == altStart + 1ULL);
+        assert(nm_v2_diag_ycbcr_retired_ring_size(argYcbcrTex) == 0u);
 
-        [cb1 commit];
-        [cb2 commit];
-        [cb3 commit];
-        [cb1 waitUntilCompleted];
-        [cb2 waitUntilCompleted];
-        [cb3 waitUntilCompleted];
-        assert(cb1.status == MTLCommandBufferStatusCompleted && cb1.error == nil);
-        assert(cb2.status == MTLCommandBufferStatusCompleted && cb2.error == nil);
-        assert(cb3.status == MTLCommandBufferStatusCompleted && cb3.error == nil);
+        // Frame 3: Slot 1 AND Slot 0 both have argEncoded=true -> must NOT overwrite Slot 0!
+        // Allocates fresh Slot 1 and retires previous Slot 1 (rid2) into bounded ring.
+        nmv2_test_fill_nv12(surfArg, 0xA3, 0x80);
+        const uint64_t rid3 = encodeArgRidFor(argYcbcrTex);
+        assert(rid3 != 0ULL && rid3 != rid1 && rid3 != rid2);
+        assert(nm_v2_diag_ycbcr_alt_alloc_count() == altStart + 2ULL);
+        assert(nm_v2_diag_ycbcr_retired_ring_size(argYcbcrTex) == 1u);
+
+        // Frames 4..6 fill the retirement ring up to 4 (5 total alt allocs).
+        uint64_t prevRid = rid3;
+        for (uint8_t step = 0; step < 3; ++step) {
+            nmv2_test_fill_nv12(surfArg, (uint8_t)(0xA4u + step), 0x80);
+            const uint64_t ridN = encodeArgRidFor(argYcbcrTex);
+            assert(ridN != 0ULL && ridN != rid1 && ridN != prevRid);
+            prevRid = ridN;
+        }
+        assert(nm_v2_diag_ycbcr_retired_ring_size(argYcbcrTex) == 4u);
+        const uint64_t altAtSteadyState = nm_v2_diag_ycbcr_alt_alloc_count();
+        assert(altAtSteadyState == altStart + 5ULL);
+
+        // Frames 7..10: ring stays strictly bounded at 4 AND recycles aged entries with ZERO new allocs!
+        for (uint8_t step = 0; step < 4; ++step) {
+            nmv2_test_fill_nv12(surfArg, (uint8_t)(0xA7u + step), 0x80);
+            const uint64_t ridN = encodeArgRidFor(argYcbcrTex);
+            assert(ridN != 0ULL && ridN != rid1 && ridN != prevRid);
+            prevRid = ridN;
+        }
+        assert(nm_v2_diag_ycbcr_retired_ring_size(argYcbcrTex) == 4u);
+        assert(nm_v2_diag_ycbcr_alt_alloc_count() == altAtSteadyState);
+        CFRelease(surfArg);
     }
 
     CFRelease(surf);

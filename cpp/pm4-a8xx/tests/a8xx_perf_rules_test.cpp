@@ -1267,6 +1267,8 @@ void test_sysmem_first(uint32_t sf_mode) {
         bool want_first[3]; // taken by the rule in modes 0, 1, 2
         bool want_scis[3];  // counted as a scissored pass kept in GMEM in modes 0, 1, 2
         bool asked_sysmem;
+        bool has_sc_rect = false;
+        ScissorRect sc_rect{0, 0, 0, 0};
     } const cases[] = {
         {"A840 linear 3392x2400 9 draws", kA840, 0, {G, 3392, 2400, 9, L}, false, {false, true, true},
          {false, false, false}, false},
@@ -1282,13 +1284,15 @@ void test_sysmem_first(uint32_t sf_mode) {
          {false, false, false}, true},
         {"A830 linear 3392x2400 9 draws", kA830, 0, {G, 3392, 2400, 9, L}, false, {false, true, true},
          {false, false, false}, false},
-        // Y900 A830 Phase 2 hybrid GMEM retention: unscissored >=2MP linear Clear multi-draw (<=4 tiles)
-        // stays in GMEM in mode 1 (unless NATIVE_METAL_A830_LINEAR_CLEAR_GMEM=0), while scissored,
-        // single-draw, depth, Load, and mode 2 stay SYSMEM.
+        // Y900 A830 Phase 2 + Wave E-2 hybrid GMEM retention: >=2MP linear Clear multi-draw (<=4 tiles)
+        // stays in GMEM in mode 1 both without scissor and with a full-screen equivalent scissor
+        // [0, 0, W, H], while partial scissor, single-draw, depth, Load, and mode 2 stay SYSMEM.
         {"A830 linear 3840x2560 4d Clear", kA830, 0, {G, 3840, 2560, 4, NM_LOAD_ACTION_CLEAR}, false,
          {false, false, true}, {false, false, false}, false},
-        {"A830 linear 3840x2560 4d Clr sc", kA830, 0, {G, 3840, 2560, 4, NM_LOAD_ACTION_CLEAR}, true,
-         {false, true, true}, {false, false, false}, false},
+        {"A830 linear 3840x2560 4d fullsc", kA830, 0, {G, 3840, 2560, 4, NM_LOAD_ACTION_CLEAR}, true,
+         {false, false, true}, {false, false, false}, false},
+        {"A830 linear 3840x2560 4d partsc", kA830, 0, {G, 3840, 2560, 4, NM_LOAD_ACTION_CLEAR}, true,
+         {false, true, true}, {false, false, false}, false, true, {100, 100, 800, 600}},
         {"A830 linear 3840x2560 1d Clear", kA830, 0, {G, 3840, 2560, 1, NM_LOAD_ACTION_CLEAR}, false,
          {false, true, true}, {false, false, false}, false},
         {"A830 linear 1920x1280 4d Clr+DS", kA830, 0, {G, 1920, 1280, 4, NM_LOAD_ACTION_CLEAR, false, true}, false,
@@ -1298,11 +1302,16 @@ void test_sysmem_first(uint32_t sf_mode) {
         const char *e = std::getenv("NATIVE_METAL_A830_LINEAR_CLEAR_GMEM");
         return e && e[0] == '0' && e[1] == '\0';
     }();
+    const bool a830_fullsc_off = []() {
+        const char *e = std::getenv("NATIVE_METAL_DISABLE_A830_FULLSCREEN_SCISSOR_GMEM");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
     for (const auto &k : cases) {
         nm_pm4_a8xx_reset_pass_emit_stats();
         std::vector<uint32_t> words;
         const std::vector<uint8_t> batch =
-            k.kind == 1 ? make_fbf_batch(k.pass.mode, true, k.scissored) : make_batch(k.pass, k.scissored);
+            k.kind == 1 ? make_fbf_batch(k.pass.mode, true, k.scissored)
+                        : make_batch(k.pass, k.scissored, k.has_sc_rect ? &k.sc_rect : nullptr);
         const NmEmitStatus st = emit(k.chip, true, batch, &words);
         CHECK(st == NM_EMIT_OK && !words.empty(), "%s: emit rc=%d [%s]", k.name, static_cast<int>(st),
               nm_pm4_a8xx_last_error_detail());
@@ -1311,7 +1320,11 @@ void test_sysmem_first(uint32_t sf_mode) {
         NmPm4A840SysmemFirstStats sf{};
         nm_pm4_a8xx_get_a840_sysmem_first(&sf);
         const bool is_a830_lcg_case = std::strcmp(k.name, "A830 linear 3840x2560 4d Clear") == 0;
-        const bool first = (is_a830_lcg_case && a830_lcg_off && sf_mode == 1u) ? true : k.want_first[sf_mode];
+        const bool is_a830_fullsc_case = std::strcmp(k.name, "A830 linear 3840x2560 4d fullsc") == 0;
+        const bool first = ((is_a830_lcg_case && a830_lcg_off && sf_mode == 1u) ||
+                            (is_a830_fullsc_case && (a830_lcg_off || a830_fullsc_off) && sf_mode == 1u))
+                               ? true
+                               : k.want_first[sf_mode];
         const bool scis = k.want_scis[sf_mode];
         const bool sysmem = first || k.asked_sysmem;
         CHECK(sf.mode == sf_mode && sf.passes == (first ? 1u : 0u) && sf.scissor_gmem == (scis ? 1u : 0u) &&

@@ -177,6 +177,19 @@ static bool a830_linear_clear_gmem_enabled() {
     return on;
 }
 
+// Wave E-2 (New Finding 4): treat a viewport/scissor command whose scissor covers the entire
+// render area ([0, 0, render_width, render_height], single viewport 0) as non-partial for the
+// A830 large linear Clear GMEM retention rule, so full-screen scissored passes keep GMEM while
+// partial dirty-rect drags still route to SYSMEM.
+// NATIVE_METAL_DISABLE_A830_FULLSCREEN_SCISSOR_GMEM=1 disables this for A/B testing.
+static bool a830_fullscreen_scissor_gmem_enabled() {
+    static const bool on = []() {
+        const char *e = std::getenv("NATIVE_METAL_DISABLE_A830_FULLSCREEN_SCISSOR_GMEM");
+        return !(e && e[0] != '\0' && e[0] != '0');
+    }();
+    return on;
+}
+
 // Passes the sysmem-first rule took (not those the compositor or small-pass rule took first), and scissored passes
 // it would take with NATIVE_METAL_A840_SYSMEM_FIRST=2 but left in GMEM (counted in every mode except 0, so the line
 // says how much GMEM work the scissored passes still are).
@@ -225,6 +238,19 @@ std::atomic<uint64_t> g_pm4_a840_fbd_draws{0};
 std::atomic<uint64_t> g_pm4_a840_fbd_fetch_draws{0};
 std::atomic<uint64_t> g_pm4_a840_fbd_passes{0};
 #endif
+// UniXNU/NativeMetal#92: which colour attachments a render pass binds (bit i = colors[i] has a
+// pixel format). Metal allows a nil texture at an index a pipeline still writes; Apple GPUs drop
+// those writes, whereas RB here would write through a zero MRT base and fault the SMMU.
+template <class RenderPass>
+static uint8_t pass_color_mask(const RenderPass &rp) {
+    uint8_t mask = 0u;
+    for (uint32_t i = 0u; i < rp.color_count && i < 8u; ++i) {
+        if (rp.colors[i].pixel_format != NM_FMT_NONE) {
+            mask |= static_cast<uint8_t>(1u << i);
+        }
+    }
+    return mask;
+}
 // NM0: RD_CHIP_ID of the A8XX instantiation = chip of the last emit_batch (A830 or A840).
 std::atomic<uint32_t> g_rd_chip_id{NM_ADRENO840_CHIP_ID};
 
@@ -1038,6 +1064,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         bool has_stencil_plane = false;
         bool ds_is_s8_only = false;
         uint32_t color_count = 0u;
+        // Colour attachments the pass actually binds (bit i = colors[i] has a texture); 0xFF = unknown.
+        uint8_t color_mask = 0xFFu;
         uint32_t draw_idx = 0u;
         // Phase A intra-pass redundant state skip cache (zero heap allocations).
         bool last_pipe_valid = false;
@@ -1436,17 +1464,37 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     std::memcpy(&ext2, cur_pipe_ptr + off_ext2, sizeof(ext2));
                     ext2_ptr = &ext2;
                 }
+                // UniXNU/NativeMetal#92: A pipeline colour output whose attachment the pass leaves nil:
+                // drop its writes (format NONE turns the MRT's output mask, component enable and SP
+                // output register off), and emit the pipeline inline instead of through its pre-baked
+                // SDS, which has the writes on. Binning runs no fragment shader.
+                bool mask_unbound = false;
+                if (!pstate.binning_only) {
+                    if (mrt_ext_ptr != nullptr) {
+                        for (uint32_t i = 0u; i < mrt_ext.mrt_count && i < 8u; ++i) {
+                            if (mrt_ext.mrts[i].pixel_format != NM_FMT_NONE &&
+                                (pstate.color_mask & (1u << i)) == 0u) {
+                                mrt_ext.mrts[i].pixel_format = NM_FMT_NONE;
+                                mask_unbound = true;
+                            }
+                        }
+                    } else if (rp_pl.mrt0_format != NM_FMT_NONE && (pstate.color_mask & 1u) == 0u) {
+                        rp_pl.mrt0_format = NM_FMT_NONE;
+                        mask_unbound = true;
+                    }
+                }
                 const bool reads_fb = ((rp_pl.fs_flags >> 8u) & 0xFFu) != 0u;
                 if (!record_only) {
                     const uint32_t fb_load_budget = (reads_fb && pstate.fb_tex_count > 0u) ? 12u : 0u;
                     const uint32_t oq_z_budget = (pstate.oq_slot_idx >= 0) ? 4u : 0u;
-                    const uint32_t pipe_budget = ((sds_va != 0ULL) ? 64u : 404u) + fb_load_budget + oq_z_budget;
+                    const uint32_t pipe_budget =
+                        ((sds_va != 0ULL && !mask_unbound) ? 64u : 404u) + fb_load_budget + oq_z_budget;
                     rs = dst_writer.ensure_budget(pipe_budget, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (rs != NM_EMIT_OK) return rs;
                     rs = attach_refs_for(idx);
                     if (rs != NM_EMIT_OK) return rs;
                 }
-                if (sds_va != 0ULL) {
+                if (sds_va != 0ULL && !mask_unbound) {
                     if (pstate.last_sds_va != sds_va || pstate.last_sds_dwords != sds_dwords) {
                         rs = dst_writer.emit_draw_state_group(0u, sds_va, sds_dwords);
                         if (rs != NM_EMIT_OK) return rs;
@@ -2580,6 +2628,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             const bool is_a750_chip = (limits.chip_id == NM_ADRENO750_CHIP_ID);
                             bool has_fb_fetch = (scan_pass_fb_fetch_mask(ci, gmem_end_ci) != 0u);
                             bool has_scissor_cmd = false;
+                            bool has_partial_scissor_cmd = false;
+                            (void)has_partial_scissor_cmd;
                             uint32_t early_draw_count = 0u;
                             for (uint32_t j = ci + 1u; j < gmem_end_ci; ++j) {
                                 const uint32_t op = commands[j].opcode;
@@ -2589,6 +2639,21 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 }
                                 if (op == NM_CMD_SET_VIEWPORT_SCISSOR) {
                                     has_scissor_cmd = true;
+                                    bool covers_full_rt = false;
+                                    if (commands[j].payload_bytes == sizeof(NmViewportScissorPayload) &&
+                                        rp.render_width > 0u && rp.render_height > 0u) {
+                                        NmViewportScissorPayload vp{};
+                                        std::memcpy(&vp, batch_bytes + hdr.payload_offset + commands[j].payload_offset,
+                                                    sizeof(vp));
+                                        if (vp.viewport_index == 0u && vp.viewport_count <= 1u &&
+                                            vp.scissor_x == 0u && vp.scissor_y == 0u &&
+                                            vp.scissor_w >= rp.render_width && vp.scissor_h >= rp.render_height) {
+                                            covers_full_rt = true;
+                                        }
+                                    }
+                                    if (!covers_full_rt) {
+                                        has_partial_scissor_cmd = true;
+                                    }
                                 }
                                 if (op == NM_CMD_DRAW_PRIMITIVES ||
                                     op == NM_CMD_DRAW_INDEXED_PRIMITIVES ||
@@ -2776,11 +2841,15 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     // passes on A830 too unless NATIVE_METAL_A840_SYSMEM_FIRST=1 is explicitly set.
                                     const bool a830_chip = limits.chip_id == NM_ADRENO830_CHIP_ID ||
                                                            limits.chip_id == NM_ADRENO830_CHIP_ID_KGSL;
+                                    const bool a830_scissor_blocks_linear_clear_gmem =
+                                        a830_fullscreen_scissor_gmem_enabled()
+                                            ? has_partial_scissor_cmd
+                                            : has_scissor_cmd;
                                     bool a830_large_linear_clear_gmem =
                                         a830_chip &&
                                         a840_sysmem_first_mode() == 1u &&
                                         a830_linear_clear_gmem_enabled() &&
-                                        !has_scissor_cmd &&
+                                        !a830_scissor_blocks_linear_clear_gmem &&
                                         !rp.has_depth_stencil &&
                                         early_draw_count >= 2u &&
                                         plan.total_tiles <= 4u &&
@@ -2931,6 +3000,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                              rp.depth_stencil.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8 ||
                              has_sep_stencil);
                         gmem_pstate.color_count = rp.color_count;
+                        gmem_pstate.color_mask = pass_color_mask(rp);
                         gmem_pstate.fb_load_offsets = &body_fb_load_offsets;
                         // Gen8 GMEM+VSC Hardware LRZ eligibility peek (iceland 0088).
                         static const bool sDisableCrossPassLrzGmem = []() {
@@ -3692,6 +3762,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                         (cand_rp.depth_stencil.pixel_format == NM_FMT_STENCIL8 ||
                                          cand_rp.depth_stencil.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
                                     p2_pstate.color_count = cand_rp.color_count;
+                                    p2_pstate.color_mask = pass_color_mask(cand_rp);
                                     p2_pstate.fb_load_offsets = &cand_p2_fb_load_offsets;
                                     for (uint32_t j = next_ci + 1u; s_st == NM_EMIT_OK && j < end2; ++j) {
                                         s_st = emit_render_pass_inner_cmd(cand_seam_p2_w, j, true, p2_pstate);
@@ -4253,6 +4324,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 bin_pstate.has_depth_plane = gmem_pstate.has_depth_plane;
                                 bin_pstate.has_stencil_plane = gmem_pstate.has_stencil_plane;
                                 bin_pstate.color_count = rp.color_count;
+                                bin_pstate.color_mask = pass_color_mask(rp);
                                 bin_pstate.binning_only = true;
                                 if (gmem_lrz_eligible && si == 0u) {
                                     bin_pstate.lrz.active = true;
@@ -5051,6 +5123,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                          rp.depth_stencil.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8 ||
                          has_sep_stencil);
                     cur_pass_state.color_count = rp.color_count;
+                    cur_pass_state.color_mask = pass_color_mask(rp);
 #if NM_PM4_GEN8
                     // iceland FBF (0038): any gen8 (A840 or A830) pass executing in sysmem must still drain
                     // CCU/UCHE before framebuffer-reading draws for coherency.

@@ -1078,6 +1078,9 @@ pub struct NmV2Device {
     lrz_tracker: Mutex<NmPm4LrzTracker>,
     /// True when backend uses single-slot ordinary client admission (`!is_ws_process` on A830).
     single_slot_active: AtomicBool,
+    /// True when the active kernel submit path consumes per-commit IOSurface seeds / scoped
+    /// import lists (`SubmitManifest` or `SubmitScoped`). Cached atomically for 0-lock ObjC checks.
+    needs_iosurface_seeds_cached: AtomicBool,
     /// Serializes single-slot unlocked `WAIT_FENCE` + Phase 3 submit so multiple app queues
     /// submit in FIFO order without holding `inner` across kernel GPU waits.
     /// Strict lock hierarchy: `single_slot_submit_lock` -> `inner` -> leaf locks.
@@ -1341,6 +1344,9 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
     let batch_pools = Arc::new(Mutex::new(BatchPools::default()));
     let retired_fence = Arc::new(AtomicU64::new(0));
     let single_slot_active = AtomicBool::new(backend.is_single_slot());
+    let needs_iosurface_seeds_cached = AtomicBool::new(
+        backend.needs_iosurface_seeds() || force_iosurface_seeds(),
+    );
     let dev = Box::new(NmV2Device {
         color: backend_xnu_adreno::a830_color_policy(chip_id, info.ubwc_version),
         device_id,
@@ -1360,6 +1366,7 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
         lrz_tracker: Mutex::new(NmPm4LrzTracker::default()),
         single_slot_active,
+        needs_iosurface_seeds_cached,
         single_slot_submit_lock: Mutex::new(()),
         #[cfg(any(test, feature = "host-mock"))]
         slot_wait_hook: Mutex::new(None),
@@ -8356,6 +8363,42 @@ fn empty_batch_elide_disabled() -> bool {
     }
 }
 
+fn force_iosurface_seeds() -> bool {
+    #[cfg(test)]
+    return empty_batch_elide_disabled_from(
+        std::env::var("NATIVE_METAL_FORCE_IOSURFACE_SEEDS")
+            .ok()
+            .as_deref(),
+    );
+    #[cfg(not(test))]
+    {
+        static FORCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *FORCE.get_or_init(|| {
+            empty_batch_elide_disabled_from(
+                std::env::var("NATIVE_METAL_FORCE_IOSURFACE_SEEDS")
+                    .ok()
+                    .as_deref(),
+            )
+        })
+    }
+}
+
+/// Returns 1 when the active kernel submit path consumes per-commit `IOSurfaceGetSeed()` entries
+/// (`SubmitManifest` or `SubmitScoped`), or 0 on stock Y900 `flags=5` (`a830-direct`) where
+/// ObjC can skip `_liveIoSurfaceRoots` scanning while preserving `MANAGED_NOCOPY` roots.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_device_needs_iosurface_seeds(dev: *mut NmV2Device) -> u32 {
+    if dev.is_null() {
+        return 0;
+    }
+    let d = unsafe { &*dev };
+    if d.needs_iosurface_seeds_cached.load(Ordering::Relaxed) {
+        1
+    } else {
+        0
+    }
+}
+
 fn batch_commit_impl(
     dev: *mut NmV2Device,
     batch: *mut NmV2CommandBatch,
@@ -8897,21 +8940,26 @@ fn batch_commit_impl(
         //     returns `Ok(())`, closing both Phase-2-error and two-queue interleaving races, and
         // (3) GPU writes via a view mark the root BO `GpuDirty` so CPU readbacks invalidate.
         g.managed_roots_phase3.clear();
+        let need_seeds = g.backend.needs_iosurface_seeds() || force_iosurface_seeds();
         let mut import_seed_map = core::mem::take(&mut g.import_seed_map_scratch);
         import_seed_map.clear();
         if !import_seeds.is_empty() {
-            import_seed_map.reserve(import_seeds.len().saturating_sub(import_seed_map.len()));
+            if need_seeds {
+                import_seed_map.reserve(import_seeds.len().saturating_sub(import_seed_map.len()));
+            }
             for entry in import_seeds {
                 if entry.reserved == NM_V2_IMPORT_SEED_FLAG_MANAGED_NOCOPY && entry.token_id != 0 {
                     g.managed_roots_phase3.insert(entry.token_id);
                 }
-                match import_seed_map.entry(entry.token_id) {
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        e.insert(Some(entry.seed));
-                    }
-                    std::collections::hash_map::Entry::Occupied(mut e) => {
-                        if *e.get() != Some(entry.seed) {
-                            e.insert(None);
+                if need_seeds {
+                    match import_seed_map.entry(entry.token_id) {
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            e.insert(Some(entry.seed));
+                        }
+                        std::collections::hash_map::Entry::Occupied(mut e) => {
+                            if *e.get() != Some(entry.seed) {
+                                e.insert(None);
+                            }
                         }
                     }
                 }
@@ -9138,45 +9186,48 @@ fn batch_commit_impl(
 
         // Collect deduplicated root BO leases (`ScopedImportAccess`) for kernel Method 19
         // `SubmitManifest` (`OPT-A1` + `P0-B1`) / A750 scoped-import maintenance.
+        // Wave E-2 Item 6: skip assembly completely when `!need_seeds` (stock Y900 Method 5).
         let mut scoped_imports = core::mem::take(&mut g.scoped_imports_scratch);
         scoped_imports.clear();
-        if prepared_submit.leases().len() <= 16 {
-            for (tok, access) in prepared_submit.leases().iter() {
-                let root_tok = g.root_bo_token(tok);
-                let is_write = (access & metal_plan::ACCESS_WRITE) != 0;
-                if let Some(existing) = scoped_imports.iter_mut().find(|e| e.token.id == root_tok.id)
-                {
-                    existing.is_write |= is_write;
-                } else {
-                    let cpu_tag = compute_cpu_tag(root_tok.id, &g.root_cpu_write_gen);
-                    scoped_imports.push(ScopedImportAccess {
-                        token: root_tok,
-                        is_write,
-                        cpu_tag,
-                    });
+        if need_seeds {
+            if prepared_submit.leases().len() <= 16 {
+                for (tok, access) in prepared_submit.leases().iter() {
+                    let root_tok = g.root_bo_token(tok);
+                    let is_write = (access & metal_plan::ACCESS_WRITE) != 0;
+                    if let Some(existing) = scoped_imports.iter_mut().find(|e| e.token.id == root_tok.id)
+                    {
+                        existing.is_write |= is_write;
+                    } else {
+                        let cpu_tag = compute_cpu_tag(root_tok.id, &g.root_cpu_write_gen);
+                        scoped_imports.push(ScopedImportAccess {
+                            token: root_tok,
+                            is_write,
+                            cpu_tag,
+                        });
+                    }
                 }
-            }
-        } else {
-            let mut idx_by_id = core::mem::take(&mut g.scoped_idx_scratch);
-            idx_by_id.clear();
-            for (tok, access) in prepared_submit.leases().iter() {
-                let root_tok = g.root_bo_token(tok);
-                let is_write = (access & metal_plan::ACCESS_WRITE) != 0;
-                if let Some(&idx) = idx_by_id.get(&root_tok.id) {
-                    scoped_imports[idx].is_write |= is_write;
-                } else {
-                    idx_by_id.insert(root_tok.id, scoped_imports.len());
-                    let cpu_tag = compute_cpu_tag(root_tok.id, &g.root_cpu_write_gen);
-                    scoped_imports.push(ScopedImportAccess {
-                        token: root_tok,
-                        is_write,
-                        cpu_tag,
-                    });
-                }
-            }
-            if idx_by_id.capacity() <= 1024 {
+            } else {
+                let mut idx_by_id = core::mem::take(&mut g.scoped_idx_scratch);
                 idx_by_id.clear();
-                g.scoped_idx_scratch = idx_by_id;
+                for (tok, access) in prepared_submit.leases().iter() {
+                    let root_tok = g.root_bo_token(tok);
+                    let is_write = (access & metal_plan::ACCESS_WRITE) != 0;
+                    if let Some(&idx) = idx_by_id.get(&root_tok.id) {
+                        scoped_imports[idx].is_write |= is_write;
+                    } else {
+                        idx_by_id.insert(root_tok.id, scoped_imports.len());
+                        let cpu_tag = compute_cpu_tag(root_tok.id, &g.root_cpu_write_gen);
+                        scoped_imports.push(ScopedImportAccess {
+                            token: root_tok,
+                            is_write,
+                            cpu_tag,
+                        });
+                    }
+                }
+                if idx_by_id.capacity() <= 1024 {
+                    idx_by_id.clear();
+                    g.scoped_idx_scratch = idx_by_id;
+                }
             }
         }
         if import_seed_map.capacity() <= 1024 {
@@ -9412,6 +9463,10 @@ fn batch_commit_impl(
         };
 
         let submitted = r3_us(trace);
+        d.needs_iosurface_seeds_cached.store(
+            g.backend.needs_iosurface_seeds() || force_iosurface_seeds(),
+            Ordering::Relaxed,
+        );
         if scoped_imports.capacity() <= 1024 {
             scoped_imports.clear();
             g.scoped_imports_scratch = scoped_imports;
@@ -17555,6 +17610,132 @@ mod tests {
 
         assert_eq!(
             nm_v2_resource_destroy(dev, buf.token_id, buf.token_generation, buf.token_kind, buf.token_flags),
+            NM_V2_OK
+        );
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn wave_e2_needs_iosurface_seeds_preserves_managed_nocopy_clean() {
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        assert!(!dev.is_null());
+
+        // Simulate a stock Y900 (`flags=5`, a830-direct) backend where neither SubmitManifest nor
+        // SubmitScoped is active, so `needs_iosurface_seeds()` is false.
+        unsafe {
+            let d = &*dev;
+            {
+                let mut g = d.inner.lock().unwrap();
+                g.backend.set_needs_iosurface_seeds_for_test(false);
+                assert!(!g.backend.needs_iosurface_seeds());
+            }
+            d.needs_iosurface_seeds_cached.store(false, Ordering::Relaxed);
+        }
+        assert_eq!(nm_v2_device_needs_iosurface_seeds(dev), 0);
+
+        // Allocate a host-imported buffer (HostImportExplicitMaint) and mark it CPU-written.
+        #[repr(align(4096))]
+        struct AlignedPage([u8; 4096]);
+        let mut backing = Box::new(AlignedPage([0x5Au8; 4096]));
+        unsafe { &*dev }.inner.lock().unwrap().backend.transport_mut().reject_rw_coherent_map = true;
+        let mut imp = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::Buffer as u16,
+                4096,
+                4096,
+                0,
+                4096,
+                1,
+                4096,
+                backing.0.as_mut_ptr() as u64,
+                &mut imp,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(imp.coherency_mode, CoherencyMode::HostImportExplicitMaint as u32);
+        assert_eq!(
+            nm_v2_resource_mark_cpu_written(
+                dev,
+                imp.token_id,
+                imp.token_generation,
+                imp.token_kind,
+                imp.token_flags,
+            ),
+            NM_V2_OK
+        );
+
+        let mut dst = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::Buffer as u16,
+                4096,
+                4096,
+                0,
+                4096,
+                1,
+                4096,
+                0,
+                &mut dst,
+            ),
+            NM_V2_OK
+        );
+
+        let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+        assert_eq!(
+            nm_v2_batch_blit_copy_buffer(
+                batch,
+                imp.token_id,
+                imp.token_generation,
+                imp.token_kind,
+                imp.token_flags,
+                0,
+                dst.token_id,
+                dst.token_generation,
+                dst.token_kind,
+                dst.token_flags,
+                0,
+                256,
+            ),
+            NM_V2_OK
+        );
+
+        // Commit passing ONLY the MANAGED_NOCOPY tag (reserved=1) with needs_iosurface_seeds=0.
+        let managed_seed = NmV2ImportSeed {
+            token_id: imp.token_id,
+            seed: 1,
+            reserved: NM_V2_IMPORT_SEED_FLAG_MANAGED_NOCOPY,
+        };
+        let cleans_before = unsafe { (&*dev).inner.lock().unwrap().telemetry.cache_clean_calls };
+        let mut fence = 0u64;
+        assert_eq!(
+            nm_v2_batch_commit_with_seeds(dev, batch, &managed_seed, 1, &mut fence),
+            NM_V2_OK
+        );
+        nm_v2_batch_destroy(batch);
+        assert!(fence > 0);
+        unsafe {
+            let g = (&*dev).inner.lock().unwrap();
+            assert!(
+                g.telemetry.cache_clean_calls > cleans_before,
+                "MANAGED_NOCOPY root MUST still trigger make_gpu_visible when needs_iosurface_seeds=false"
+            );
+            assert!(
+                g.root_cleaned_cpu_gen.contains_key(&imp.token_id),
+                "MANAGED_NOCOPY root_cleaned_cpu_gen must advance even when IOSurface seeds are skipped"
+            );
+        }
+
+        assert_eq!(
+            nm_v2_resource_destroy(dev, dst.token_id, dst.token_generation, dst.token_kind, dst.token_flags),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_destroy(dev, imp.token_id, imp.token_generation, imp.token_kind, imp.token_flags),
             NM_V2_OK
         );
         nm_v2_device_destroy(dev);

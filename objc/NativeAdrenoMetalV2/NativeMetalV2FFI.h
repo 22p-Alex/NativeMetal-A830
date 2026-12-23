@@ -1073,6 +1073,7 @@ int32_t nm_v2_batch_blit_copy_texture_to_buffer(NmV2CommandBatch *batch,
                                                 uint16_t dst_kind, uint16_t dst_flags,
                                                 uint64_t dst_offset, uint32_t dst_bpr);
 
+uint32_t nm_v2_device_needs_iosurface_seeds(NmV2Device *dev);
 int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *out_fence_value);
 int32_t nm_v2_batch_commit_with_seeds(NmV2Device *dev, NmV2CommandBatch *batch,
                                       const NmV2ImportSeed *import_seeds,

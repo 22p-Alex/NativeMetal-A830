@@ -9014,6 +9014,136 @@ void test_nm04a_unaligned_gmem_preload_sds_and_no_reloc_tables(const char *rd_sd
         nm_pm4_a740_result_free(&res_legacy);
         nm_pm4_a740_result_free(&res_sds);
         nm_pm4_a740_result_free(&res_no_reloc);
+
+        // UniXNU/NativeMetal#92: Pipeline with colour output bound in a depth/stencil-only pass
+        // (color_count == 0, nil colorAttachment[0]) must drop its colour writes and emit inline
+        // rather than through its pre-baked SDS (which has RB_PS_MRT_CNTL != 0).
+        {
+            NmRenderPassBeginPayload rp_ds{};
+            rp_ds.render_mode = NM_RENDER_MODE_SYSMEM;
+            rp_ds.render_width = 64;
+            rp_ds.render_height = 64;
+            rp_ds.sample_count = 1;
+            rp_ds.color_count = 0;
+            rp_ds.has_depth_stencil = 1;
+            rp_ds.depth_stencil.va = ress[2].gpu_addr.va;
+            rp_ds.depth_stencil.size_bytes = 64u * 64u * 8u;
+            rp_ds.depth_stencil.width = 64;
+            rp_ds.depth_stencil.height = 64;
+            rp_ds.depth_stencil.stride_bytes = 64u * 4u;
+            rp_ds.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT_STENCIL8;
+            rp_ds.depth_stencil.layout = NM_LAYOUT_LINEAR;
+            rp_ds.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
+            rp_ds.depth_stencil.store_action = NM_STORE_ACTION_STORE;
+
+            std::vector<uint8_t> pl_ds;
+            auto push_ds = [&](const auto &v) -> uint32_t {
+                while (pl_ds.size() % 8 != 0) pl_ds.push_back(0);
+                uint32_t off = static_cast<uint32_t>(pl_ds.size());
+                pl_ds.resize(off + sizeof(v));
+                std::memcpy(pl_ds.data() + off, &v, sizeof(v));
+                return off;
+            };
+            uint32_t rp_ds_off = push_ds(rp_ds);
+            uint32_t pso_ds_off = push_ds(pso);
+
+            std::vector<NmCommandRecord> cmds_ds;
+            NmCommandRecord bp{};
+            bp.opcode = NM_CMD_BEGIN_PASS;
+            bp.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            bp.pass_id = 1;
+            bp.resource_start = 2;
+            bp.resource_count = 1;
+            bp.payload_offset = rp_ds_off;
+            bp.payload_bytes = sizeof(rp_ds);
+            bp.inline_args[0] = 1;
+            bp.inline_args[1] = 1;
+            cmds_ds.push_back(bp);
+
+            NmCommandRecord bind{};
+            bind.opcode = NM_CMD_BIND_RENDER_PIPELINE;
+            bind.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            bind.pass_id = 1;
+            bind.resource_start = 0;
+            bind.resource_count = 4;
+            bind.payload_offset = pso_ds_off;
+            bind.payload_bytes = sizeof(pso);
+            bind.inline_args[0] = pso.vs_va;
+            bind.inline_args[1] = pso.fs_va;
+            bind.inline_args[2] = ress[3].gpu_addr.va;
+            bind.inline_args[3] = sds_cnt;
+            cmds_ds.push_back(bind);
+
+            NmCommandRecord draw{};
+            draw.opcode = NM_CMD_DRAW_PRIMITIVES;
+            draw.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            draw.pass_id = 1;
+            draw.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
+            draw.inline_args[1] = 0ULL | (3ULL << 32u);
+            draw.inline_args[2] = 1ULL | (0ULL << 32u);
+            cmds_ds.push_back(draw);
+
+            NmCommandRecord ep{};
+            ep.opcode = NM_CMD_END_PASS;
+            ep.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            ep.pass_id = 1;
+            ep.inline_args[0] = 1;
+            cmds_ds.push_back(ep);
+
+            auto ds_bytes = build_batch(as_gen, cmds_ds, ress, {}, {}, pl_ds);
+            NmPm4EmitConfig cfg_ds{};
+            cfg_ds.flags = NM_PM4_EMIT_FLAG_GMEM_IB2;
+            NmPm4SegmentedResult res_ds{};
+            assert(nm_pm4_a740_emit_batch(ds_bytes.data(), ds_bytes.size(), as_gen, &cfg_ds, &res_ds) == NM_EMIT_OK);
+
+            uint32_t ds_sds_enable = 0;
+            bool saw_rb_mrt_cntl = false;
+            bool saw_rb_out_mask = false;
+            bool saw_sp_mrt_cntl = false;
+            uint32_t rb_mrt_cntl_val = ~0u;
+            uint32_t rb_out_mask_val = ~0u;
+            uint32_t sp_mrt_cntl_val = ~0u;
+            for (uint32_t i = 0; i < res_ds.word_count;) {
+                uint32_t w = res_ds.words[i];
+                uint32_t ty = (w >> 28u) & 0xFu;
+                if (ty == 4u) {
+                    uint32_t reg = (w >> 8u) & 0x3FFFFu;
+                    uint32_t cnt = w & 0x7Fu;
+                    for (uint32_t k = 0; k < cnt && (i + 1u + k) < res_ds.word_count; ++k) {
+                        uint32_t r = reg + k;
+                        uint32_t v = res_ds.words[i + 1u + k];
+                        if (r == REG_A6XX_RB_PS_MRT_CNTL) {
+                            saw_rb_mrt_cntl = true;
+                            rb_mrt_cntl_val = v;
+                        } else if (r == REG_A6XX_RB_PS_OUTPUT_MASK) {
+                            saw_rb_out_mask = true;
+                            rb_out_mask_val = v;
+                        } else if (r == REG_A6XX_SP_PS_MRT_CNTL) {
+                            saw_sp_mrt_cntl = true;
+                            sp_mrt_cntl_val = v;
+                        }
+                    }
+                    i += 1u + cnt;
+                } else if (ty == 7u) {
+                    uint32_t op = (w >> 16u) & 0x7Fu;
+                    uint32_t cnt = w & 0x7FFFu;
+                    if (op == CP_SET_DRAW_STATE && cnt == 3u) {
+                        uint32_t d0 = res_ds.words[i + 1u];
+                        if ((d0 & CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS) == 0u) {
+                            ++ds_sds_enable;
+                        }
+                    }
+                    i += 1u + cnt;
+                } else {
+                    assert(false);
+                }
+            }
+            assert(ds_sds_enable == 0u);
+            assert(saw_rb_mrt_cntl && rb_mrt_cntl_val == 0u);
+            assert(saw_rb_out_mask && rb_out_mask_val == 0u);
+            assert(saw_sp_mrt_cntl && sp_mrt_cntl_val == 0u);
+            nm_pm4_a740_result_free(&res_ds);
+        }
     }
 
     // 4. #912 P0-3: Unaligned 4x MSAA GMEM resolve (renderArea 31x29 into 64x64 1x UBWC4 resolve

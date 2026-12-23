@@ -856,6 +856,21 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         self.manifest_submit_supported && (self.params.flags & params_flags::SUBMIT_MANIFEST) != 0
     }
 
+    /// True when the active kernel submit path consumes per-commit IOSurface seeds /
+    /// scoped import access lists (`SubmitManifest` Method 19/21 or legacy `SubmitScoped`).
+    /// Stock Y900 `flags=5` (`a830-direct`) uses plain Method 5 `SUBMIT` so this is `false`,
+    /// letting callers skip `IOSurfaceGetSeed()` scanning and `scoped_imports` assembly while
+    /// preserving userspace `MANAGED_NOCOPY` cache maintenance.
+    pub fn needs_iosurface_seeds(&self) -> bool {
+        self.manifest_submit_active() || self.scoped_submit_supported
+    }
+
+    #[doc(hidden)]
+    pub fn set_needs_iosurface_seeds_for_test(&mut self, enabled: bool) {
+        self.manifest_submit_supported = enabled;
+        self.scoped_submit_supported = enabled;
+    }
+
     /// Whether manifest submissions go out as Method 21 (`SubmitManifestFlex`, up to 160 accesses).
     pub fn manifest_flex_active(&self) -> bool {
         self.manifest_flex_supported
@@ -5136,6 +5151,7 @@ mod tests {
         assert!(!backend.manifest_submit_active());
         assert!(!backend.status_page_active());
         assert!(!backend.scoped_submit_supported);
+        assert!(!backend.needs_iosurface_seeds());
         assert!(!backend.memory_pressure_active());
         assert!(backend.single_slot);
 

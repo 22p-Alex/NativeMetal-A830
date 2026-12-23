@@ -7966,27 +7966,33 @@ nmv2_ios_root_unlocked:
     NmV2ImportSeed stackSeeds[128];
     uint32_t stackCount = 0u;
     std::vector<NmV2ImportSeed> heapSeeds;
+    // Wave E-2 Item 6: Stock Y900 (`flags=5`, no SubmitManifest / SubmitScoped) never consumes
+    // IOSurfaceGetSeed() entries in the kernel; skip the `_liveIoSurfaceRoots` scan when the
+    // backend reports `!needs_iosurface_seeds()`, while strictly keeping `MANAGED_NOCOPY` roots!
+    const BOOL needIoSurfaceSeeds = (nm_v2_device_needs_iosurface_seeds(_dev) != 0u);
     [_ioSurfaceRootCond lock];
-    for (NMV2IoSurfaceRoot *r in _liveIoSurfaceRoots) {
-        if (!r || r->_isNoCopyReservation || !r->_iosurface || r->_res.token_id == 0ULL) continue;
-        if (r->_state != NMV2IoSurfaceRootStateActive && r->_state != NMV2IoSurfaceRootStateIdle) {
-            continue;
-        }
-        if (r->_cpuMappedDirectly.load(std::memory_order_acquire)) {
-            continue;
-        }
-        NmV2ImportSeed entry{};
-        entry.token_id = r->_res.token_id;
-        entry.seed = IOSurfaceGetSeed(r->_iosurface);
-        entry.reserved = 0u;
-        if (heapSeeds.empty() && stackCount < 128u) {
-            stackSeeds[stackCount++] = entry;
-        } else {
-            if (heapSeeds.empty()) {
-                heapSeeds.reserve((size_t)stackCount + 16u);
-                heapSeeds.insert(heapSeeds.end(), stackSeeds, stackSeeds + stackCount);
+    if (needIoSurfaceSeeds) {
+        for (NMV2IoSurfaceRoot *r in _liveIoSurfaceRoots) {
+            if (!r || r->_isNoCopyReservation || !r->_iosurface || r->_res.token_id == 0ULL) continue;
+            if (r->_state != NMV2IoSurfaceRootStateActive && r->_state != NMV2IoSurfaceRootStateIdle) {
+                continue;
             }
-            heapSeeds.push_back(entry);
+            if (r->_cpuMappedDirectly.load(std::memory_order_acquire)) {
+                continue;
+            }
+            NmV2ImportSeed entry{};
+            entry.token_id = r->_res.token_id;
+            entry.seed = IOSurfaceGetSeed(r->_iosurface);
+            entry.reserved = 0u;
+            if (heapSeeds.empty() && stackCount < 128u) {
+                stackSeeds[stackCount++] = entry;
+            } else {
+                if (heapSeeds.empty()) {
+                    heapSeeds.reserve((size_t)stackCount + 16u);
+                    heapSeeds.insert(heapSeeds.end(), stackSeeds, stackSeeds + stackCount);
+                }
+                heapSeeds.push_back(entry);
+            }
         }
     }
     static const bool sDisableManagedNoCopyTag = []() {
@@ -28957,6 +28963,11 @@ struct NMV2YCbCrBackingSlot {
     id<MTLTexture> _yTex;
     id<MTLTexture> _uvTex;
     NMV2YCbCrBackingSlot _slots[2];
+    // Bounded FIFO retirement/recycle ring for Slot 1 backing pairs previously bound through
+    // MTLArgumentEncoder (which only writes gpuResourceID without CB `_retainedObjects`
+    // retention). Keeps recent retired descriptors valid without unbounded VRAM growth and
+    // recycles aged entries once their CB readers complete (zero steady-state allocs).
+    std::vector<NMV2YCbCrBackingSlot> _retiredArgSlots;
     __weak id<MTLDevice> _device;
     uint64_t _lastCheckedCb;
     std::mutex _lock;
@@ -28990,6 +29001,28 @@ static thread_local bool gNmV2InYCbCrGpuPass = false;
 
 extern "C" uint64_t nm_v2_diag_ycbcr_alt_alloc_count(void) {
     return gNmV2YCbCrStatAltAlloc.load(std::memory_order_relaxed);
+}
+
+extern "C" size_t nm_v2_diag_ycbcr_retired_ring_size(id<MTLTexture> tex) {
+    NMV2Texture *nt = nm_v2_as_texture(tex);
+    if (!nt) return 0u;
+    NMV2YCbCrConvBox *conv = nt->_ycbcrConv;
+    if (!conv && nt->_parentTexture) conv = nt->_parentTexture->_ycbcrConv;
+    if (!conv) return 0u;
+    std::lock_guard<std::mutex> lock(conv->_lock);
+    return conv->_retiredArgSlots.size();
+}
+
+extern "C" uint64_t nm_v2_diag_ycbcr_active_gpu_rid(id<MTLTexture> tex) {
+    NMV2Texture *nt = nm_v2_as_texture(tex);
+    if (!nt) return 0ULL;
+    NMV2YCbCrConvBox *conv = nt->_ycbcrConv;
+    if (!conv && nt->_parentTexture) conv = nt->_parentTexture->_ycbcrConv;
+    if (!conv) return nt.gpuResourceID._impl;
+    std::lock_guard<std::mutex> lock(conv->_lock);
+    const uint8_t idx = conv->_activeSlot;
+    NMV2Texture *ret = (idx == 0u) ? nt : conv->_slots[1].strongRetTex;
+    return ret ? ret.gpuResourceID._impl : nt.gpuResourceID._impl;
 }
 
 static bool nm_v2_ensure_ycbcr_gpu_pipeline(id<MTLDevice> device,
@@ -29266,12 +29299,11 @@ static NMV2Texture *nm_v2_refresh_converted_ycbcr_box(NMV2YCbCrConvBox *conv,
             ? ((NMV2CommandQueue *)uploadQ)->_gpuPriority
             : 2u;
 
-    auto pruneReaders = [&](uint8_t idx, bool *outNeedSameQueueDrain) {
-        NMV2YCbCrBackingSlot &slot = conv->_slots[idx];
+    auto pruneReaderVec = [&](std::vector<NMV2YCbCrWeakCbRef> &readers, bool *outNeedSameQueueDrain) {
         bool needDrain = false;
         size_t wIdx = 0;
-        for (size_t i = 0; i < slot.readers.size(); ++i) {
-            NMV2CommandBuffer *r = slot.readers[i].cb;
+        for (size_t i = 0; i < readers.size(); ++i) {
+            NMV2CommandBuffer *r = readers[i].cb;
             if (!r) continue;
             const bool submitted = r->_submitDoneAtomic.load(std::memory_order_acquire);
             if (submitted) {
@@ -29285,11 +29317,14 @@ static NMV2Texture *nm_v2_refresh_converted_ycbcr_box(NMV2YCbCrConvBox *conv,
             } else if (curCb && r != curCb && r->_queue == curCb->_queue && r->_committedFlag) {
                 needDrain = true;
             }
-            if (wIdx != i) slot.readers[wIdx] = std::move(slot.readers[i]);
+            if (wIdx != i) readers[wIdx] = std::move(readers[i]);
             ++wIdx;
         }
-        slot.readers.resize(wIdx);
+        readers.resize(wIdx);
         if (outNeedSameQueueDrain) *outNeedSameQueueDrain = needDrain;
+    };
+    auto pruneReaders = [&](uint8_t idx, bool *outNeedSameQueueDrain) {
+        pruneReaderVec(conv->_slots[idx].readers, outNeedSameQueueDrain);
     };
 
     const uint8_t curSlot = canSwapBacking ? conv->_activeSlot : 0u;
@@ -29319,21 +29354,48 @@ static NMV2Texture *nm_v2_refresh_converted_ycbcr_box(NMV2YCbCrConvBox *conv,
                 gNmV2YCbCrStatAltAlloc.fetch_add(1ULL, std::memory_order_relaxed);
             }
         }
-        if (conv->_slots[otherSlot].readers.empty() && slotRawTex(otherSlot) != nil) {
+        if (conv->_slots[otherSlot].readers.empty() && !conv->_slots[otherSlot].argEncoded &&
+            slotRawTex(otherSlot) != nil) {
             targetSlot = otherSlot;
         } else {
-            // Both slots still have live unsubmitted CB readers (triple conflict): allocate a
-            // fresh Slot 1 backing pair. Earlier Slot 1 readers hold strong references in their
-            // `_retainedObjects` until GPU completion, so replacing Slot 1 never frees them early.
+            // Both slots still have live readers or MTLArgumentEncoder binds (triple conflict):
+            // recycle an aged retired MTLArgumentEncoder Slot 1 once its CB readers complete, or
+            // allocate a fresh Slot 1 backing pair. Direct encoder binds keep earlier Slot 1
+            // textures alive in CB `_retainedObjects`; for MTLArgumentEncoder binds (`curCb == nil`),
+            // retire the old Slot 1 into a bounded FIFO ring so its gpuResourceID does not dangle.
+            static constexpr size_t kMaxRetiredArgSlots = 4u;
             NMV2Texture *freshRaw = nil;
             NMV2Texture *freshRet = nil;
-            if (nm_v2_alloc_ycbcr_backing_pair(dev, conv->_bits, conv->_srgb,
-                                               conv->_width, conv->_height, &freshRaw, &freshRet)) {
+            bool reusedFromRing = false;
+            if (conv->_slots[1].argEncoded && conv->_slots[1].strongRawTex &&
+                conv->_retiredArgSlots.size() >= kMaxRetiredArgSlots) {
+                NMV2YCbCrBackingSlot oldest = std::move(conv->_retiredArgSlots.front());
+                conv->_retiredArgSlots.erase(conv->_retiredArgSlots.begin());
+                pruneReaderVec(oldest.readers, nullptr);
+                if (oldest.readers.empty() && oldest.strongRawTex) {
+                    freshRaw = oldest.strongRawTex;
+                    freshRet = oldest.strongRetTex;
+                    reusedFromRing = true;
+                }
+            }
+            if (!freshRaw) {
+                nm_v2_alloc_ycbcr_backing_pair(dev, conv->_bits, conv->_srgb,
+                                               conv->_width, conv->_height, &freshRaw, &freshRet);
+            }
+            if (freshRaw) {
+                if (conv->_slots[1].argEncoded && conv->_slots[1].strongRawTex) {
+                    if (conv->_retiredArgSlots.size() >= kMaxRetiredArgSlots) {
+                        conv->_retiredArgSlots.erase(conv->_retiredArgSlots.begin());
+                    }
+                    conv->_retiredArgSlots.push_back(std::move(conv->_slots[1]));
+                }
+                conv->_slots[1] = NMV2YCbCrBackingSlot{};
                 conv->_slots[1].strongRawTex = freshRaw;
                 conv->_slots[1].strongRetTex = freshRet;
                 conv->_slots[1].argEncoded = false;
-                conv->_slots[1].readers.clear();
-                gNmV2YCbCrStatAltAlloc.fetch_add(1ULL, std::memory_order_relaxed);
+                if (!reusedFromRing) {
+                    gNmV2YCbCrStatAltAlloc.fetch_add(1ULL, std::memory_order_relaxed);
+                }
                 targetSlot = 1u;
             }
         }
