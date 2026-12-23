@@ -1401,6 +1401,7 @@ static inline BOOL nm_v2_trace_sample_dims(uint32_t width, uint32_t height) {
 static void nm_v2_sample_region_bgra(const uint8_t *base, uint32_t width, uint32_t height,
                                      uint32_t bpr, uint32_t y0, uint32_t y1, uint32_t rows,
                                      uint32_t xStride, NMV2SampleStat *out) {
+    (void)height;
     out->opaqueBlack = -1.0; out->transparent = -1.0;
     if (!base || y1 <= y0 || width == 0 || (uint64_t)bpr < (uint64_t)width * 4ULL) return;
     uint64_t total = 0, ob = 0, tr = 0;
@@ -10880,6 +10881,7 @@ struct NMV2ThreadPtrScope {
 - (BOOL)_isOnSubmitQueue;
 - (void)_takeOverReadyOnSubmitQueueUpTo:(NMV2CommandBuffer *)targetCb;
 - (void)_drainSubmitWorker;
+- (void)_waitForPendingSubmits;
 @end
 
 @interface NMV2PendingEventOp : NSObject {
@@ -11057,6 +11059,7 @@ struct NMV2RenderSlotTable {
     BOOL _hasSegmentsAtCommit;
     BOOL _hasShadowAtCommit; // #510: frozen at commit; forces _submitQueue (never inline on caller thread)
     BOOL _inRenderPass; // #510: YES while inside an active NMV2RenderCommandEncoder
+    uint64_t _cbSeqId;  // Monotonic per-process CB id (never reused across malloc frees)
     uint64_t _submitSeq;
     BOOL _completing;
     BOOL _finished;
@@ -11135,6 +11138,16 @@ struct NMV2RenderSlotTable {
                                fenceRetired:(BOOL)fenceRetired
                                 deviceState:(NMV2DeviceState *)capturedState;
 @end
+
+static void nm_v2_refresh_converted_ycbcr_box(NMV2YCbCrConvBox *conv, NMV2CommandBuffer *curCb);
+static inline void nm_v2_maybe_refresh_ycbcr_texture(__unsafe_unretained NMV2Texture *t,
+                                                     __unsafe_unretained NMV2CommandBuffer *curCb) {
+    if (!t) return;
+    NMV2YCbCrConvBox *ycbcrConv = t->_ycbcrConv ?: (t->_parentTexture ? t->_parentTexture->_ycbcrConv : nil);
+    if (__builtin_expect(ycbcrConv != nil, 0)) {
+        nm_v2_refresh_converted_ycbcr_box(ycbcrConv, curCb);
+    }
+}
 
 static BOOL nm_v2_cb_data_arena_slice_fast(
     __unsafe_unretained NMV2CommandBuffer *cb,
@@ -18837,7 +18850,9 @@ static void nm_v2_argbuf_add_struct_slots(MTLStructType *st, uint64_t baseOff,
         return;
     }
     if (![(id)texture isKindOfClass:[NMV2Texture class]]) return;
-    const uint64_t rid = [(NMV2Texture *)texture gpuResourceID]._impl;
+    NMV2Texture *nt = (NMV2Texture *)texture;
+    nm_v2_maybe_refresh_ycbcr_texture(nt, nil);
+    const uint64_t rid = [nt gpuResourceID]._impl;
     [self _writeHandle:rid expectedKind:kNMV2ArgBufTexture atIndex:index];
 }
 
@@ -20726,7 +20741,20 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
         [_queueCond unlock];
     }
 }
+- (void)_waitForPendingSubmits {
+    if ([self _isOnSubmitQueue] || tNMV2ActiveSubmitQueue == (__bridge const void *)self) return;
+    [_queueCond lock];
+    if (_pendingSubmitCount > 0u && _pendingEventWaitSubmitCount == 0u) {
+        _queueCondWaiters += 1u;
+        while (_pendingSubmitCount > 0u && _pendingEventWaitSubmitCount == 0u) {
+            [_queueCond wait];
+        }
+        _queueCondWaiters -= 1u;
+    }
+    [_queueCond unlock];
+}
 - (id<MTLCommandBuffer>)commandBuffer {
+    static std::atomic<uint64_t> gNmV2NextCbSeqId{1ULL};
     NMV2DeviceState *st = nm_v2_state(_device);
     if (!st || !st->_dev) return nil;
     NMV2CommandBuffer *cb = [[NMV2CommandBuffer alloc] init];
@@ -20734,6 +20762,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
     cb->_deviceState = st;
     cb->_backendBox = st->_backendBox;
     cb->_queue = self;
+    cb->_cbSeqId = gNmV2NextCbSeqId.fetch_add(1ULL, std::memory_order_relaxed);
     cb->_status = MTLCommandBufferStatusNotEnqueued;
     cb->_retainedReferences = YES;
     // R7: Lazy-allocate rarely-used per-CB ObjC collections on first insert (nil-safe on all readers),
@@ -25450,6 +25479,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     }
     NMV2Texture *s = (NMV2Texture *)sourceTexture;
     NMV2Texture *d = (NMV2Texture *)destinationTexture;
+    nm_v2_maybe_refresh_ycbcr_texture(s, _cmdBuf);
     if (d->_isImmutableGpuRo) {
         NMV2_LOCK(_cmdBuf) {
             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
@@ -26586,6 +26616,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     }
     NMV2Texture *s = (NMV2Texture *)sourceTexture;
     NMV2Buffer *d = (NMV2Buffer *)destinationBuffer;
+    nm_v2_maybe_refresh_ycbcr_texture(s, _cmdBuf);
     if (d->_isGpuRo) {
         NMV2_LOCK(_cmdBuf) {
             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: cannot write GPU read-only destination buffer");
@@ -27461,6 +27492,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     }
     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
     if (!t) return;
+    nm_v2_maybe_refresh_ycbcr_texture(t, _cmdBuf);
     if (_boundTextures[index] == t) return;
     _boundTextures[index] = t;
     if (index < 64u) _csTexMaskLo |= (1ULL << (uint32_t)index);
@@ -28667,6 +28699,7 @@ struct NMV2YCbCrGpuParams {
     float extra[4]; // (norm_mul, codes_flag, 0, 0)
 };
 struct NMV2YCbCrGpuPipeline {
+    __weak id<MTLDevice> device;
     id<MTLRenderPipelineState> pso8;
     id<MTLRenderPipelineState> pso10;
     id<MTLSamplerState> sampler;
@@ -28677,8 +28710,9 @@ struct NMV2YCbCrGpuPipeline {
 @public
     uint32_t _surfaceId;
     uint32_t _format;
+    uint32_t _ostype;
     uint32_t _seed;
-    uint32_t _sum;
+    uint64_t _sum;
     bool _sumValid;
     unsigned _bits;
     IOSurfaceRef _source;
@@ -28687,7 +28721,7 @@ struct NMV2YCbCrGpuPipeline {
     id<MTLTexture> _uvTex;
     __weak id<MTLTexture> _rawTex;
     __weak id<MTLDevice> _device;
-    uintptr_t _lastCheckedCb;
+    uint64_t _lastCheckedCb;
     std::mutex _lock;
 }
 @end
@@ -28720,9 +28754,10 @@ static bool nm_v2_ensure_ycbcr_gpu_pipeline(id<MTLDevice> device,
                                             id<MTLRenderPipelineState> *outPso8,
                                             id<MTLRenderPipelineState> *outPso10,
                                             id<MTLSamplerState> *outSampler) {
+    if (!device) return false;
     {
         std::lock_guard<std::mutex> lock(gNmV2ConvertedYCbCrLock);
-        if (gNmV2YCbCrPipe.initialized) {
+        if (gNmV2YCbCrPipe.initialized && gNmV2YCbCrPipe.device == device) {
             if (!gNmV2YCbCrPipe.pso8 || !gNmV2YCbCrPipe.pso10 || !gNmV2YCbCrPipe.sampler) return false;
             *outPso8 = gNmV2YCbCrPipe.pso8;
             *outPso10 = gNmV2YCbCrPipe.pso10;
@@ -28759,7 +28794,8 @@ static bool nm_v2_ensure_ycbcr_gpu_pipeline(id<MTLDevice> device,
     id<MTLSamplerState> samp = [device newSamplerStateWithDescriptor:sd];
 
     std::lock_guard<std::mutex> lock(gNmV2ConvertedYCbCrLock);
-    if (!gNmV2YCbCrPipe.initialized) {
+    if (!gNmV2YCbCrPipe.initialized || gNmV2YCbCrPipe.device != device) {
+        gNmV2YCbCrPipe.device = device;
         gNmV2YCbCrPipe.pso8 = pso8;
         gNmV2YCbCrPipe.pso10 = pso10;
         gNmV2YCbCrPipe.sampler = samp;
@@ -28772,26 +28808,53 @@ static bool nm_v2_ensure_ycbcr_gpu_pipeline(id<MTLDevice> device,
     return true;
 }
 
-static uint32_t nm_v2_ycbcr_luma_sum(IOSurfaceRef surface) {
-    if (!surface || IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess) {
-        return 0u;
+static bool nm_v2_ycbcr_content_hash(IOSurfaceRef surface, uint64_t *outHash) {
+    if (!surface || !outHash ||
+        IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess) {
+        return false;
     }
-    const uint8_t *y = (const uint8_t *)IOSurfaceGetBaseAddressOfPlane(surface, 0);
-    const size_t row = IOSurfaceGetBytesPerRowOfPlane(surface, 0);
-    const size_t h = IOSurfaceGetHeightOfPlane(surface, 0);
-    uint32_t sum = 2166136261u;
-    if (y && row >= 16u && h >= 16u) {
-        const size_t stepR = h / 8u;
-        const size_t stepX = row / 8u;
-        for (size_t r = stepR / 2u; r < h; r += stepR) {
-            const uint8_t *yr = y + r * row;
-            for (size_t x = stepX / 2u; x < row; x += stepX) {
-                sum = (sum ^ yr[x]) * 16777619u;
+    uint64_t h = 14695981039346656037ULL;
+    auto mixPlane = [&](size_t plane, size_t grid) -> bool {
+        const uint8_t *base = (const uint8_t *)IOSurfaceGetBaseAddressOfPlane(surface, plane);
+        const size_t row = IOSurfaceGetBytesPerRowOfPlane(surface, plane);
+        const size_t height = IOSurfaceGetHeightOfPlane(surface, plane);
+        const size_t widthBytes =
+            IOSurfaceGetWidthOfPlane(surface, plane) * IOSurfaceGetBytesPerElementOfPlane(surface, plane);
+        const size_t span = (widthBytes > 0u && widthBytes < row) ? widthBytes : row;
+        if (!base || row == 0u || height == 0u || span == 0u) return false;
+        const size_t rCount = (height < grid) ? height : grid;
+        const size_t stepR = height / rCount;
+        const size_t startR = stepR / 2u;
+        if (span >= 4u) {
+            const size_t maxWords = span / 4u;
+            const size_t cCount = (maxWords < grid) ? maxWords : grid;
+            const size_t stepX = (span - 4u) / (cCount > 1u ? cCount : 1u);
+            const size_t startX = stepX / 2u;
+            for (size_t ri = 0u; ri < rCount; ++ri) {
+                const uint8_t *ptr = base + (startR + ri * stepR) * row;
+                for (size_t ci = 0u; ci < cCount; ++ci) {
+                    const size_t off = startX + ci * stepX;
+                    uint32_t word = 0u;
+                    memcpy(&word, ptr + (off <= span - 4u ? off : span - 4u), sizeof(word));
+                    h = (h ^ (uint64_t)word) * 1099511628211ULL;
+                }
+            }
+        } else {
+            for (size_t ri = 0u; ri < rCount; ++ri) {
+                const uint8_t *ptr = base + (startR + ri * stepR) * row;
+                for (size_t x = 0u; x < span; ++x) {
+                    h = (h ^ (uint64_t)ptr[x]) * 1099511628211ULL;
+                }
             }
         }
-    }
+        return true;
+    };
+    const bool okY = mixPlane(0u, 16u);
+    const bool okUV = (IOSurfaceGetPlaneCount(surface) > 1u) ? mixPlane(1u, 8u) : true;
     IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr);
-    return sum;
+    if (!okY || !okUV) return false;
+    *outHash = h;
+    return true;
 }
 
 static bool nm_v2_gpu_convert_ycbcr_planes(id<MTLDevice> device,
@@ -28799,7 +28862,8 @@ static bool nm_v2_gpu_convert_ycbcr_planes(id<MTLDevice> device,
                                            id<MTLTexture> uvTex,
                                            id<MTLTexture> rawTex,
                                            unsigned bits,
-                                           const NMV2YCbCrGpuParams &params) {
+                                           const NMV2YCbCrGpuParams &params,
+                                           NMV2CommandBuffer *curCb) {
     if (!device || !yTex || !uvTex || !rawTex || gNmV2InYCbCrGpuPass) return false;
     gNmV2InYCbCrGpuPass = true;
     struct Guard { ~Guard() { gNmV2InYCbCrGpuPass = false; } } guard;
@@ -28810,14 +28874,24 @@ static bool nm_v2_gpu_convert_ycbcr_planes(id<MTLDevice> device,
     if (!nm_v2_ensure_ycbcr_gpu_pipeline(device, &pso8, &pso10, &samp)) return false;
     id<MTLCommandQueue> q = [st _internalUploadQueueForDevice:device];
     if (!q) return false;
+    // Drain any prior async submits on `curCb->_queue` so earlier frames that sampled `rawTex`
+    // reach the kernel ring strictly BEFORE `cb` overwrites `rawTex` in-place.
+    if (curCb && curCb->_queue && curCb->_queue != q) {
+        [curCb->_queue _waitForPendingSubmits];
+    }
     id<MTLCommandBuffer> cb = [q commandBuffer];
     if (!cb) return false;
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
     rp.colorAttachments[0].texture = rawTex;
-    rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
     id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
     if (!enc) return false;
+    const NSUInteger rw = rawTex.width;
+    const NSUInteger rh = rawTex.height;
+    [enc setViewport:(MTLViewport){0.0, 0.0, (double)rw, (double)rh, 0.0, 1.0}];
+    [enc setScissorRect:(MTLScissorRect){0u, 0u, rw, rh}];
     [enc setRenderPipelineState:(bits == 8u ? pso8 : pso10)];
     [enc setFragmentTexture:yTex atIndex:0];
     [enc setFragmentTexture:uvTex atIndex:1];
@@ -28825,55 +28899,54 @@ static bool nm_v2_gpu_convert_ycbcr_planes(id<MTLDevice> device,
     [enc setFragmentBytes:&params length:sizeof(params) atIndex:0];
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [enc endEncoding];
-    // WindowServer shares Ring 0 (FIFO). `commitAndWaitUntilSubmitted` guarantees kernel Ring 0
-    // submission strictly before WindowServer submits its composite CB, without waiting for GPU completion.
+    // Same-process queues share the device GPU ring FIFO. `commitAndWaitUntilSubmitted` guarantees
+    // kernel submission strictly before `curCb` submits, without blocking for GPU completion.
     return [(NMV2CommandBuffer *)cb commitAndWaitUntilSubmitted] ? true : false;
 }
 
 static void nm_v2_refresh_converted_ycbcr_box(NMV2YCbCrConvBox *conv, NMV2CommandBuffer *curCb) {
     if (!conv || gNmV2InYCbCrGpuPass) return;
-    id<MTLDevice> dev = nil;
-    id<MTLTexture> yTex = nil;
-    id<MTLTexture> uvTex = nil;
-    id<MTLTexture> rawTex = nil;
-    NMV2YCbCrGpuParams params{};
-    unsigned bits = 8u;
+    // Hold `conv->_lock` across check + convert + state commit so concurrent binds cannot observe
+    // a prematurely updated hash/seed before `cb_conv` reaches the GPU ring, and failed converts retry.
+    // Lock hierarchy: `conv->_lock` -> `gNmV2ConvertedYCbCrLock` (never inverted).
+    std::lock_guard<std::mutex> lock(conv->_lock);
+    if (!conv->_source) return;
+    const uint64_t cbSeq = curCb ? curCb->_cbSeqId : 0ULL;
+    const uint32_t seed = IOSurfaceGetSeed(conv->_source);
     bool needRefresh = false;
     bool fromSeed = false;
+    uint64_t sum = conv->_sum;
+    bool sumOk = conv->_sumValid;
 
-    {
-        std::lock_guard<std::mutex> lock(conv->_lock);
-        if (!conv->_source) return;
-        const uintptr_t cbKey = (uintptr_t)(__bridge void *)curCb;
-        const uint32_t seed = IOSurfaceGetSeed(conv->_source);
-        if (seed != conv->_seed) {
-            conv->_seed = seed;
-            conv->_sumValid = false;
-            conv->_lastCheckedCb = cbKey;
+    if (seed != conv->_seed) {
+        sumOk = nm_v2_ycbcr_content_hash(conv->_source, &sum);
+        needRefresh = true;
+        fromSeed = true;
+    } else {
+        if (cbSeq != 0ULL && conv->_lastCheckedCb == cbSeq) return;
+        sumOk = nm_v2_ycbcr_content_hash(conv->_source, &sum);
+        if (!conv->_sumValid || !sumOk || sum != conv->_sum) {
             needRefresh = true;
-            fromSeed = true;
         } else {
-            if (cbKey != 0u && conv->_lastCheckedCb == cbKey) return;
-            conv->_lastCheckedCb = cbKey;
-            const uint32_t sum = nm_v2_ycbcr_luma_sum(conv->_source);
-            if (!conv->_sumValid) {
+            conv->_lastCheckedCb = cbSeq;
+            return;
+        }
+    }
+
+    id<MTLDevice> dev = conv->_device;
+    id<MTLTexture> yTex = conv->_yTex;
+    id<MTLTexture> uvTex = conv->_uvTex;
+    id<MTLTexture> rawTex = conv->_rawTex;
+    if (needRefresh && dev && yTex && uvTex && rawTex) {
+        if (nm_v2_gpu_convert_ycbcr_planes(dev, yTex, uvTex, rawTex, conv->_bits, conv->_params, curCb)) {
+            conv->_seed = seed;
+            if (sumOk) {
                 conv->_sum = sum;
                 conv->_sumValid = true;
-                return;
+            } else {
+                conv->_sumValid = false;
             }
-            if (sum == conv->_sum) return;
-            conv->_sum = sum;
-            needRefresh = true;
-        }
-        dev = conv->_device;
-        yTex = conv->_yTex;
-        uvTex = conv->_uvTex;
-        rawTex = conv->_rawTex;
-        params = conv->_params;
-        bits = conv->_bits;
-    }
-    if (needRefresh && dev && yTex && uvTex && rawTex) {
-        if (nm_v2_gpu_convert_ycbcr_planes(dev, yTex, uvTex, rawTex, bits, params)) {
+            conv->_lastCheckedCb = cbSeq;
             const uint64_t total = fromSeed
                 ? gNmV2YCbCrStatSeedRefresh.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL
                 : gNmV2YCbCrStatSumRefresh.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
@@ -28896,11 +28969,7 @@ static void nm_v2_refresh_converted_ycbcr_box(NMV2YCbCrConvBox *conv, NMV2Comman
 
 static id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, MTLTextureDescriptor *desc,
                                                     IOSurfaceRef surface, NSUInteger plane) {
-    static const bool isWS = []() {
-        const char *prog = getprogname();
-        return prog && strcmp(prog, "WindowServer") == 0;
-    }();
-    if (!isWS || !device || !desc || !surface || plane != 0) return nil;
+    if (!device || !desc || !surface || plane != 0) return nil;
     const NSUInteger f = (NSUInteger)desc.pixelFormat;
     unsigned sub = 3u, bits = 8u;
     bool codes = false;
@@ -28937,6 +29006,7 @@ static id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, MTLTex
         return nil;
     }
     const uint32_t sid = IOSurfaceGetID(surface);
+    const uint32_t ostype = IOSurfaceGetPixelFormat(surface);
     {
         NMV2Texture *found = nil;
         {
@@ -28947,7 +29017,10 @@ static id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, MTLTex
                 if (!liveTex) continue;
                 if (writeIdx != i) gNmV2YCbCrLive[writeIdx] = gNmV2YCbCrLive[i];
                 if (!found && gNmV2YCbCrLive[writeIdx].surfaceId == sid &&
-                    gNmV2YCbCrLive[writeIdx].format == (uint32_t)f) {
+                    gNmV2YCbCrLive[writeIdx].format == (uint32_t)f &&
+                    liveTex.width == w && liveTex.height == h &&
+                    liveTex->_ycbcrConv && liveTex->_ycbcrConv->_ostype == ostype &&
+                    liveTex->_ycbcrConv->_device == device) {
                     found = liveTex;
                 }
                 ++writeIdx;
@@ -28956,15 +29029,17 @@ static id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, MTLTex
         }
         if (found) {
             gNmV2YCbCrStatReused.fetch_add(1ULL, std::memory_order_relaxed);
-            if (found->_ycbcrConv) {
-                nm_v2_refresh_converted_ycbcr_box(found->_ycbcrConv, nil);
+            // Force the next encoder bind (Render/Compute/Blit/ArgBuf) to re-verify `(seed, hash)`
+            // in strict Ring FIFO order rather than firing an out-of-order conversion with `curCb=nil`.
+            if (NMV2YCbCrConvBox *foundConv = found->_ycbcrConv) {
+                std::lock_guard<std::mutex> convLock(foundConv->_lock);
+                foundConv->_lastCheckedCb = 0ULL;
             }
             return found;
         }
     }
 
     const uint32_t seed = IOSurfaceGetSeed(surface);
-    const uint32_t ostype = IOSurfaceGetPixelFormat(surface);
     const bool full = ((ostype & 0xffu) == 'f') || (ostype == 0x78663230u /* 'xf20' */);
     double kr = 0.299, kb = 0.114;
     if (CFTypeRef value = IOSurfaceCopyValue(surface, CFSTR("IOSurfaceYCbCrMatrix"))) {
@@ -29026,7 +29101,10 @@ static id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, MTLTex
         : rawTex;
     if (!retTex) return nil;
 
-    if (!nm_v2_gpu_convert_ycbcr_planes(device, yTex, uvTex, rawTex, bits, params)) {
+    // Hash BEFORE initial conversion so any overwrite arriving concurrently triggers a refresh on first bind.
+    uint64_t initSum = 0ULL;
+    const bool initSumOk = nm_v2_ycbcr_content_hash(surface, &initSum);
+    if (!nm_v2_gpu_convert_ycbcr_planes(device, yTex, uvTex, rawTex, bits, params, nil)) {
         return nil;
     }
 
@@ -29036,9 +29114,10 @@ static id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, MTLTex
         NMV2YCbCrConvBox *conv = [[NMV2YCbCrConvBox alloc] init];
         conv->_surfaceId = sid;
         conv->_format = (uint32_t)f;
+        conv->_ostype = ostype;
         conv->_seed = seed;
-        conv->_sum = 0u;
-        conv->_sumValid = false;
+        conv->_sum = initSum;
+        conv->_sumValid = initSumOk;
         conv->_bits = bits;
         conv->_source = (IOSurfaceRef)CFRetain(surface);
         conv->_params = params;
@@ -29046,7 +29125,7 @@ static id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, MTLTex
         conv->_uvTex = uvTex;
         conv->_rawTex = rawTex;
         conv->_device = device;
-        conv->_lastCheckedCb = 0u;
+        conv->_lastCheckedCb = 0ULL;
         rawObj->_ycbcrConv = conv;
         retObj->_ycbcrConv = conv;
 
@@ -29850,6 +29929,7 @@ static id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, MTLTex
     }
     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
     if (!t) return;
+    nm_v2_maybe_refresh_ycbcr_texture(t, _cmdBuf);
     if (_slots->vertexTextures[index] == t) return;
     _slots->vertexTextures[index] = t;
     if (index < 64u) _vsTexMaskLo |= (1ULL << index);
@@ -30015,10 +30095,7 @@ static id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, MTLTex
     }
     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
     if (!t) return;
-    NMV2YCbCrConvBox *ycbcrConv = t->_ycbcrConv ?: (t->_parentTexture ? t->_parentTexture->_ycbcrConv : nil);
-    if (__builtin_expect(ycbcrConv != nil, 0)) {
-        nm_v2_refresh_converted_ycbcr_box(ycbcrConv, _cmdBuf);
-    }
+    nm_v2_maybe_refresh_ycbcr_texture(t, _cmdBuf);
     if (_slots->fragmentTextures[index] == t) return;
     _slots->fragmentTextures[index] = t;
     if (index < 64u) _fsTexMaskLo |= (1ULL << index);
