@@ -671,6 +671,8 @@ pub struct MockXnuTransport {
     pub auto_retire_status_page: bool,
     /// GetDeviceInfo answer; None = the A740 reference answer.
     pub device_info_override: Option<NativeAdrenoAbiDeviceInfo>,
+    /// When true, simulates PianoA830 direct ABI transport (`a830_direct() == true`).
+    pub a830_direct_override: bool,
 }
 
 impl Default for MockXnuTransport {
@@ -725,11 +727,25 @@ impl Default for MockXnuTransport {
             status_page_box: sp,
             auto_retire_status_page: true,
             device_info_override: None,
+            a830_direct_override: false,
         }
     }
 }
 
 impl MockXnuTransport {
+    /// The answers of stock Y900 PianoA830 ABI v2: `flags = 5` (`HOST_IMPORT | MEMORY_PRESSURE`,
+    /// where bit 2 is `NativeAdrenoParamsGpuPrivate`), no `SUBMIT_MANIFEST`, no `STATUS_PAGE`,
+    /// direct A830 transport, and Adreno 830 device info.
+    #[must_use]
+    pub fn y900_stock_a830() -> Self {
+        Self {
+            params_flags: params_flags::HOST_IMPORT | params_flags::MEMORY_PRESSURE,
+            device_info_override: Some(crate::chip::a830_device_info_stub()),
+            a830_direct_override: true,
+            ..Self::default()
+        }
+    }
+
     /// The answers of our A840 kernel (iceland AGXAccelerator): GetDeviceInfo = chip 0x44050a31,
     /// GMEM 18 MiB, UBWC 6, ClientIova; Query flags HostImport | OwnedCoherent only (no status page,
     /// no manifest submit, no Method 21).
@@ -742,11 +758,13 @@ impl MockXnuTransport {
         }
     }
 
-    /// Host-mock device selection by name (`a840` = [`Self::iceland_a840`]); anything else = default.
+    /// Host-mock device selection by name (`a840` = [`Self::iceland_a840`],
+    /// `a830`/`y900` = [`Self::y900_stock_a830`]); anything else = default.
     #[must_use]
     pub fn for_mock_device(name: Option<&str>) -> Self {
         match name {
             Some("a840") | Some("0x44050a31") => Self::iceland_a840(),
+            Some("a830") | Some("y900") => Self::y900_stock_a830(),
             _ => Self::default(),
         }
     }
@@ -1406,5 +1424,9 @@ impl XnuAdrenoTransport for MockXnuTransport {
         } else {
             None
         }
+    }
+
+    fn a830_direct(&self) -> bool {
+        self.a830_direct_override
     }
 }

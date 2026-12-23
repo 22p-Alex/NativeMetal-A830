@@ -2990,9 +2990,9 @@ static void test_r5_unload_shader_caches_and_iosurface_lru(id<MTLDevice> dev) {
         unsetenv("NATIVE_METAL_IOSURFACE_ALLOW_RO");
     }
 
-    // 3. Owned tex pool (R9: 32 MiB single / 32 MiB total cap with 1.0s idle TTL):
-    //    6 MiB RT AND 20 MiB Chrome-sized RT both pool without evicting each other, while a
-    //    40 MiB (>32 MiB single-RT cap) RT MUST NOT enter or evict existing pooled RTs!
+    // 3. Owned tex pool (perf17: 96 MiB single / 192 MiB total cap with 1.0s idle TTL):
+    //    6 MiB RT, 20 MiB Chrome-sized RT, and 37.5 MiB Y900 4K RT all pool without evicting each other,
+    //    while a 100 MiB (>96 MiB single-RT cap) RT MUST NOT enter or evict existing pooled RTs!
     MTLTextureDescriptor *medTd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                      width:1536
                                                                                     height:1024
@@ -3021,9 +3021,23 @@ static void test_r5_unload_shader_caches_and_iosurface_lru(id<MTLDevice> dev) {
     const uint64_t poolCountAfterChromeRt = nm_v2_host_test_owned_tex_pool_count(dev);
     assert(poolCountAfterChromeRt == poolCountAfterMed + 1);
 
+    MTLTextureDescriptor *y9004kTd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                        width:3840
+                                                                                       height:2560
+                                                                                    mipmapped:NO];
+    y9004kTd.storageMode = MTLStorageModePrivate;
+    y9004kTd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    @autoreleasepool {
+        id<MTLTexture> k4 = [dev newTextureWithDescriptor:y9004kTd];
+        assert(k4 != nil);
+        k4 = nil;
+    }
+    const uint64_t poolCountAfter4k = nm_v2_host_test_owned_tex_pool_count(dev);
+    assert(poolCountAfter4k == poolCountAfterChromeRt + 1);
+
     MTLTextureDescriptor *hugeTd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                                                                      width:3200
-                                                                                     height:3200
+                                                                                      width:5120
+                                                                                     height:5120
                                                                                   mipmapped:NO];
     hugeTd.storageMode = MTLStorageModePrivate;
     hugeTd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
@@ -3032,7 +3046,7 @@ static void test_r5_unload_shader_caches_and_iosurface_lru(id<MTLDevice> dev) {
         assert(h1 != nil);
         h1 = nil;
     }
-    assert(nm_v2_host_test_owned_tex_pool_count(dev) == poolCountAfterChromeRt);
+    assert(nm_v2_host_test_owned_tex_pool_count(dev) == poolCountAfter4k);
 
     ((void (*)(id, SEL))objc_msgSend)(dev, unloadSel);
     assert(nm_v2_host_test_owned_tex_pool_count(dev) == 0);
@@ -5104,6 +5118,363 @@ static void test_r16_device_status_poll_restart_and_fault(id<MTLDevice> dev) {
     printf("PASS: r16 device status poll: restart keeps the generation, a failed restart is reported once\n");
 }
 
+extern "C" uint64_t nm_v2_diag_ycbcr_alt_alloc_count(void);
+
+static void test_wave_e1_command_queue_max_cb_backpressure(id<MTLDevice> dev) {
+    id<MTLCommandQueue> q = [dev newCommandQueueWithMaxCommandBufferCount:1];
+    assert(q != nil);
+    assert(((NSUInteger (*)(id, SEL))objc_msgSend)(q, @selector(maxCommandBufferCount)) == 1u);
+
+    // Subtest A: maxCommandBufferCount=1 blocks a second commandBuffer until the first completes.
+    {
+        id<MTLCommandBuffer> cb1 = [q commandBuffer];
+        assert(cb1 != nil);
+        dispatch_semaphore_t started = dispatch_semaphore_create(0);
+        dispatch_semaphore_t acquired = dispatch_semaphore_create(0);
+        __block id<MTLCommandBuffer> cb2 = nil;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            dispatch_semaphore_signal(started);
+            cb2 = [q commandBuffer];
+            dispatch_semaphore_signal(acquired);
+        });
+        assert(dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 2LL * NSEC_PER_SEC)) == 0);
+        // Must still be blocked while cb1 is uncommitted & alive.
+        assert(dispatch_semaphore_wait(acquired, dispatch_time(DISPATCH_TIME_NOW, 40LL * NSEC_PER_MSEC)) != 0);
+
+        [cb1 commit];
+        [cb1 waitUntilCompleted];
+        assert(cb1.status == MTLCommandBufferStatusCompleted);
+        assert(dispatch_semaphore_wait(acquired, dispatch_time(DISPATCH_TIME_NOW, 2LL * NSEC_PER_SEC)) == 0);
+        assert(cb2 != nil);
+        [cb2 commit];
+        [cb2 waitUntilCompleted];
+        assert(cb2.status == MTLCommandBufferStatusCompleted);
+    }
+
+    // Subtest B: Dropping an uncommitted CB releases its slot in -dealloc.
+    {
+        dispatch_semaphore_t started = dispatch_semaphore_create(0);
+        dispatch_semaphore_t acquired = dispatch_semaphore_create(0);
+        __block id<MTLCommandBuffer> cbAfterDealloc = nil;
+        @autoreleasepool {
+            id<MTLCommandBuffer> uncommitted = [q commandBuffer];
+            assert(uncommitted != nil);
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                dispatch_semaphore_signal(started);
+                cbAfterDealloc = [q commandBuffer];
+                dispatch_semaphore_signal(acquired);
+            });
+            assert(dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 2LL * NSEC_PER_SEC)) == 0);
+            assert(dispatch_semaphore_wait(acquired, dispatch_time(DISPATCH_TIME_NOW, 40LL * NSEC_PER_MSEC)) != 0);
+            uncommitted = nil;
+        }
+        assert(dispatch_semaphore_wait(acquired, dispatch_time(DISPATCH_TIME_NOW, 2LL * NSEC_PER_SEC)) == 0);
+        assert(cbAfterDealloc != nil);
+        [cbAfterDealloc commit];
+        [cbAfterDealloc waitUntilCompleted];
+        assert(cbAfterDealloc.status == MTLCommandBufferStatusCompleted);
+    }
+
+    // Subtest C: Allocating a new CB inside addCompletedHandler: on maxCommandBufferCount=1 MUST NOT deadlock.
+    {
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        __block BOOL nestedOk = NO;
+        id<MTLCommandBuffer> cbOuter = [q commandBuffer];
+        assert(cbOuter != nil);
+        [cbOuter addCompletedHandler:^(id<MTLCommandBuffer> completedCb) {
+            assert(completedCb.status == MTLCommandBufferStatusCompleted);
+            id<MTLCommandBuffer> cbNested = [q commandBuffer];
+            if (cbNested != nil) {
+                [cbNested commit];
+                [cbNested waitUntilCompleted];
+                nestedOk = (cbNested.status == MTLCommandBufferStatusCompleted);
+            }
+            dispatch_semaphore_signal(done);
+        }];
+        [cbOuter commit];
+        assert(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 2LL * NSEC_PER_SEC)) == 0);
+        assert(nestedOk);
+    }
+
+    // Subtest D: Allocating a new CB inside addScheduledHandler: on maxCommandBufferCount=1 MUST NOT deadlock
+    // (completion worker publishes state & releases slot independently of _callbackQueue).
+    {
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        __block BOOL nestedOk = NO;
+        id<MTLCommandBuffer> cbOuter = [q commandBuffer];
+        assert(cbOuter != nil);
+        [cbOuter addScheduledHandler:^(id<MTLCommandBuffer> schedCb) {
+            (void)schedCb;
+            id<MTLCommandBuffer> cbNested = [q commandBuffer];
+            if (cbNested != nil) {
+                [cbNested commit];
+                [cbNested waitUntilCompleted];
+                nestedOk = (cbNested.status == MTLCommandBufferStatusCompleted);
+            }
+            dispatch_semaphore_signal(done);
+        }];
+        [cbOuter commit];
+        assert(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 2LL * NSEC_PER_SEC)) == 0);
+        assert(nestedOk);
+    }
+
+    // Subtest E: Committed CB blocked on an unsignaled MTLEvent holds the slot until signaled & completed.
+    {
+        id<MTLSharedEvent> ev = [dev newSharedEvent];
+        assert(ev != nil);
+        id<MTLCommandBuffer> cbWait = [q commandBuffer];
+        assert(cbWait != nil);
+        [cbWait encodeWaitForEvent:ev value:1];
+        [cbWait commit];
+
+        dispatch_semaphore_t started = dispatch_semaphore_create(0);
+        dispatch_semaphore_t acquired = dispatch_semaphore_create(0);
+        __block id<MTLCommandBuffer> cbAfterEv = nil;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            dispatch_semaphore_signal(started);
+            cbAfterEv = [q commandBuffer];
+            dispatch_semaphore_signal(acquired);
+        });
+        assert(dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 2LL * NSEC_PER_SEC)) == 0);
+        assert(dispatch_semaphore_wait(acquired, dispatch_time(DISPATCH_TIME_NOW, 40LL * NSEC_PER_MSEC)) != 0);
+
+        ev.signaledValue = 1;
+        [cbWait waitUntilCompleted];
+        assert(cbWait.status == MTLCommandBufferStatusCompleted);
+        assert(dispatch_semaphore_wait(acquired, dispatch_time(DISPATCH_TIME_NOW, 2LL * NSEC_PER_SEC)) == 0);
+        assert(cbAfterEv != nil);
+        [cbAfterEv commit];
+        [cbAfterEv waitUntilCompleted];
+        assert(cbAfterEv.status == MTLCommandBufferStatusCompleted);
+    }
+    printf("PASS: test_wave_e1_command_queue_max_cb_backpressure\n");
+}
+
+static IOSurfaceRef nmv2_test_create_nv12_surface(size_t w, size_t h) {
+    const size_t yBpr = (w + 63u) & ~63u;
+    const size_t uvW = w / 2u;
+    const size_t uvH = h / 2u;
+    const size_t uvBpr = (uvW * 2u + 63u) & ~63u;
+    const size_t ySize = yBpr * h;
+    const size_t uvSize = uvBpr * uvH;
+    NSDictionary *p0 = @{
+        (id)kIOSurfacePlaneWidth: @(w),
+        (id)kIOSurfacePlaneHeight: @(h),
+        (id)kIOSurfacePlaneBytesPerElement: @(1),
+        (id)kIOSurfacePlaneBytesPerRow: @(yBpr),
+        (id)kIOSurfacePlaneOffset: @(0),
+        (id)kIOSurfacePlaneSize: @(ySize),
+    };
+    NSDictionary *p1 = @{
+        (id)kIOSurfacePlaneWidth: @(uvW),
+        (id)kIOSurfacePlaneHeight: @(uvH),
+        (id)kIOSurfacePlaneBytesPerElement: @(2),
+        (id)kIOSurfacePlaneBytesPerRow: @(uvBpr),
+        (id)kIOSurfacePlaneOffset: @(ySize),
+        (id)kIOSurfacePlaneSize: @(uvSize),
+    };
+    NSDictionary *props = @{
+        (id)kIOSurfaceWidth: @(w),
+        (id)kIOSurfaceHeight: @(h),
+        (id)kIOSurfacePixelFormat: @((uint32_t)'420v'),
+        (id)kIOSurfaceAllocSize: @(ySize + uvSize),
+        (id)kIOSurfacePlaneInfo: @[p0, p1],
+    };
+    return IOSurfaceCreate((__bridge CFDictionaryRef)props);
+}
+
+static void nmv2_test_fill_nv12(IOSurfaceRef surf, uint8_t yByte, uint8_t uvByte) {
+    assert(IOSurfaceLock(surf, 0, nullptr) == kIOReturnSuccess);
+    uint8_t *yBase = (uint8_t *)IOSurfaceGetBaseAddressOfPlane(surf, 0);
+    const size_t yBpr = IOSurfaceGetBytesPerRowOfPlane(surf, 0);
+    const size_t yH = IOSurfaceGetHeightOfPlane(surf, 0);
+    memset(yBase, yByte, yBpr * yH);
+    uint8_t *uvBase = (uint8_t *)IOSurfaceGetBaseAddressOfPlane(surf, 1);
+    const size_t uvBpr = IOSurfaceGetBytesPerRowOfPlane(surf, 1);
+    const size_t uvH = IOSurfaceGetHeightOfPlane(surf, 1);
+    memset(uvBase, uvByte, uvBpr * uvH);
+    assert(IOSurfaceUnlock(surf, 0, nullptr) == kIOReturnSuccess);
+}
+
+static void test_wave_e1_ycbcr_lazy_double_buffer_isolation(id<MTLDevice> dev) {
+    IOSurfaceRef surf = nmv2_test_create_nv12_surface(64, 64);
+    assert(surf != nullptr);
+    nmv2_test_fill_nv12(surf, 0x10, 0x80);
+
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)500
+                                                                                  width:64 height:64 mipmapped:NO];
+    td.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> ycbcrTex = [dev newTextureWithDescriptor:td iosurface:surf plane:0];
+    assert(ycbcrTex != nil);
+    assert(ycbcrTex.pixelFormat == MTLPixelFormatRGBA8Unorm);
+
+    MTLTextureDescriptor *rtDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                      width:64 height:64 mipmapped:NO];
+    rtDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    id<MTLTexture> rtTex = [dev newTextureWithDescriptor:rtDesc];
+    assert(rtTex != nil);
+
+    auto bindInRenderPass = [&](id<MTLCommandBuffer> cb, id<MTLTexture> tex) {
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = rtTex;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+        assert(enc != nil);
+        [enc setFragmentTexture:tex atIndex:0];
+        [enc endEncoding];
+    };
+
+    MTLArgumentDescriptor *dTex = [MTLArgumentDescriptor argumentDescriptor];
+    dTex.dataType = MTLDataTypeTexture;
+    dTex.index = 0;
+    id<MTLArgumentEncoder> argEnc = [dev newArgumentEncoderWithArguments:@[dTex]];
+    assert(argEnc != nil);
+    id<MTLBuffer> argBuf = [dev newBufferWithLength:argEnc.encodedLength options:MTLResourceStorageModeShared];
+    assert(argBuf != nil);
+    auto encodeArgRid = [&]() -> uint64_t {
+        [argEnc setArgumentBuffer:argBuf offset:0];
+        [argEnc setTexture:ycbcrTex atIndex:0];
+        uint64_t rid = 0;
+        memcpy(&rid, argBuf.contents, sizeof(rid));
+        return rid;
+    };
+
+    id<MTLCommandQueue> q1 = [dev newCommandQueue];
+    id<MTLCommandQueue> q2 = [dev newCommandQueue];
+    assert(q1 != nil && q2 != nil);
+
+    const uint64_t alt0 = nm_v2_diag_ycbcr_alt_alloc_count();
+    const uint64_t slot0Rid = ycbcrTex.gpuResourceID._impl;
+    assert(slot0Rid != 0ULL);
+
+    // Subtest A: Normal single-queue sequential refreshes reuse Slot 0 in-place with ZERO alt allocations.
+    {
+        id<MTLCommandBuffer> cb1 = [q1 commandBuffer];
+        bindInRenderPass(cb1, ycbcrTex);
+        [cb1 commit];
+        [cb1 waitUntilCompleted];
+        assert(cb1.status == MTLCommandBufferStatusCompleted);
+
+        nmv2_test_fill_nv12(surf, 0x22, 0x80);
+        id<MTLCommandBuffer> cb2 = [q1 commandBuffer];
+        bindInRenderPass(cb2, ycbcrTex);
+        [cb2 commit];
+        [cb2 waitUntilCompleted];
+        assert(cb2.status == MTLCommandBufferStatusCompleted);
+
+        assert(nm_v2_diag_ycbcr_alt_alloc_count() == alt0);
+    }
+
+    // Subtest B: Cross-queue / uncommitted conflict lazily allocates Slot 1 without overwriting Slot 0.
+    {
+        nmv2_test_fill_nv12(surf, 0x33, 0x80);
+        id<MTLCommandBuffer> cbA = [q1 commandBuffer];
+        bindInRenderPass(cbA, ycbcrTex);
+        // Leave cbA uncommitted so Slot 0 still has a live unsubmitted reader.
+        assert(nm_v2_diag_ycbcr_alt_alloc_count() == alt0);
+
+        nmv2_test_fill_nv12(surf, 0x44, 0x80);
+        id<MTLCommandBuffer> cbB = [q2 commandBuffer];
+        bindInRenderPass(cbB, ycbcrTex);
+        assert(nm_v2_diag_ycbcr_alt_alloc_count() == alt0 + 1ULL);
+
+        // Encoding into ArgumentEncoder on the same frame must report Slot 1's distinct gpuResourceID.
+        const uint64_t ridSlot1 = encodeArgRid();
+        assert(ridSlot1 != 0ULL && ridSlot1 != slot0Rid);
+
+        [cbA commit];
+        [cbB commit];
+        [cbA waitUntilCompleted];
+        [cbB waitUntilCompleted];
+        assert(cbA.status == MTLCommandBufferStatusCompleted && cbA.error == nil);
+        assert(cbB.status == MTLCommandBufferStatusCompleted && cbB.error == nil);
+    }
+
+    // Subtest C: Same-queue _pendingEventWaitSubmitCount > 0 conflict switches to the idle slot
+    // without blocking on the unsignaled event or overwriting the waiting CB's backing slot!
+    {
+        id<MTLSharedEvent> ev = [dev newSharedEvent];
+        assert(ev != nil);
+        nmv2_test_fill_nv12(surf, 0x55, 0x80);
+        id<MTLCommandBuffer> cbWait = [q1 commandBuffer];
+        [cbWait encodeWaitForEvent:ev value:1];
+        bindInRenderPass(cbWait, ycbcrTex);
+        [cbWait commit];
+        // Wait briefly so cbWait enters _readyToSubmit / _pendingEventWaitSubmitCount > 0.
+        usleep(10000);
+
+        // Remember which slot cbWait is holding (via same-frame non-refresh arg encode? No, avoid mutating argEncoded;
+        // just verify cbNext does NOT block and switches slots when surf updates!).
+        nmv2_test_fill_nv12(surf, 0x66, 0x80);
+        id<MTLCommandBuffer> cbNext = [q1 commandBuffer];
+        bindInRenderPass(cbNext, ycbcrTex);
+        // Must have reached here immediately without blocking on `ev`!
+        const uint64_t ridAfterWait = encodeArgRid();
+        assert(ridAfterWait != 0ULL);
+        ev.signaledValue = 1;
+        [cbNext commit];
+        [cbWait waitUntilCompleted];
+        [cbNext waitUntilCompleted];
+        assert(cbWait.status == MTLCommandBufferStatusCompleted && cbWait.error == nil);
+        assert(cbNext.status == MTLCommandBufferStatusCompleted && cbNext.error == nil);
+    }
+
+    // Subtest D (New Finding 1): ArgumentEncoder (curCb == nil) refresh while an uncommitted CB
+    // holds the active slot MUST switch to the other slot instead of overwriting in-place.
+    {
+        nmv2_test_fill_nv12(surf, 0x77, 0x80);
+        id<MTLCommandBuffer> cbHold = [q1 commandBuffer];
+        bindInRenderPass(cbHold, ycbcrTex);
+        const uint64_t ridHeld = encodeArgRid(); // same frame: returns cbHold's active slot
+
+        nmv2_test_fill_nv12(surf, 0x88, 0x80);
+        const uint64_t ridArgFresh = encodeArgRid(); // curCb == nil refresh: must switch slots!
+        assert(ridArgFresh != 0ULL && ridArgFresh != ridHeld);
+
+        [cbHold commit];
+        [cbHold waitUntilCompleted];
+        assert(cbHold.status == MTLCommandBufferStatusCompleted && cbHold.error == nil);
+    }
+
+    // Subtest E (Triple conflict): 3 simultaneous uncommitted CBs on 3 distinct frames must each
+    // receive an isolated backing texture (allocates fresh Slot 1 on the 3rd conflict; earlier
+    // Slot 1 stays strongly retained by cb2 until completion).
+    {
+        const uint64_t altBeforeTriple = nm_v2_diag_ycbcr_alt_alloc_count();
+        nmv2_test_fill_nv12(surf, 0x91, 0x80);
+        id<MTLCommandBuffer> cb1 = [q1 commandBuffer];
+        bindInRenderPass(cb1, ycbcrTex);
+        const uint64_t rid1 = encodeArgRid();
+
+        nmv2_test_fill_nv12(surf, 0x92, 0x80);
+        id<MTLCommandBuffer> cb2 = [q2 commandBuffer];
+        bindInRenderPass(cb2, ycbcrTex);
+        const uint64_t rid2 = encodeArgRid();
+
+        nmv2_test_fill_nv12(surf, 0x93, 0x80);
+        id<MTLCommandBuffer> cb3 = [q1 commandBuffer];
+        bindInRenderPass(cb3, ycbcrTex);
+        const uint64_t rid3 = encodeArgRid();
+
+        assert(rid1 != rid2 && rid2 != rid3 && rid1 != rid3);
+        assert(nm_v2_diag_ycbcr_alt_alloc_count() == altBeforeTriple + 1ULL);
+
+        [cb1 commit];
+        [cb2 commit];
+        [cb3 commit];
+        [cb1 waitUntilCompleted];
+        [cb2 waitUntilCompleted];
+        [cb3 waitUntilCompleted];
+        assert(cb1.status == MTLCommandBufferStatusCompleted && cb1.error == nil);
+        assert(cb2.status == MTLCommandBufferStatusCompleted && cb2.error == nil);
+        assert(cb3.status == MTLCommandBufferStatusCompleted && cb3.error == nil);
+    }
+
+    CFRelease(surf);
+    printf("PASS: test_wave_e1_ycbcr_lazy_double_buffer_isolation\n");
+}
+
 int main() {
     // Keep PASS lines that precede a failing assert(): stdout is a pipe under run_objc_tests.py.
     setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -5167,6 +5538,8 @@ int main() {
         NMV2_RUN_TEST(test_occlusion_query_validation_dedup_batching_and_lazy_scratch, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
         NMV2_RUN_TEST(test_r16_device_status_poll_restart_and_fault, dev);
+        NMV2_RUN_TEST(test_wave_e1_command_queue_max_cb_backpressure, dev);
+        NMV2_RUN_TEST(test_wave_e1_ycbcr_lazy_double_buffer_isolation, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");
     return 0;

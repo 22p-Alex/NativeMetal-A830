@@ -28,12 +28,19 @@ import tempfile
 from pathlib import Path
 
 PM4_SOURCES = (
-    "src/ib_writer.cpp",
-    "src/emitter.cpp",
-    "src/sysmem_3d.cpp",
-    "src/gmem_a740.cpp",
-    "src/ubwc_a740.cpp",
-    "src/descriptors_a740.cpp",
+    "cpp/pm4-a740/src/ib_writer.cpp",
+    "cpp/pm4-a740/src/emitter.cpp",
+    "cpp/pm4-a740/src/sysmem_3d.cpp",
+    "cpp/pm4-a740/src/gmem_a740.cpp",
+    "cpp/pm4-a740/src/ubwc_a740.cpp",
+    "cpp/pm4-a740/src/descriptors_a740.cpp",
+    "cpp/pm4-a830/src/descriptors_a830.cpp",
+    "cpp/pm4-a830/src/pm4_a830.cpp",
+    "cpp/pm4-a8xx/src/descriptors_a8xx.cpp",
+    "cpp/pm4-a8xx/src/emitter_a8xx.cpp",
+    "cpp/pm4-a8xx/src/gmem_a8xx.cpp",
+    "cpp/pm4-a8xx/src/ib_writer_a8xx.cpp",
+    "cpp/pm4-a8xx/src/sysmem_3d_a8xx.cpp",
 )
 
 AIR_SOURCES = (
@@ -120,6 +127,8 @@ def main() -> int:
             *([] if with_air else ["-DNM_V2_NO_AIR_COMPILER=1"]),
             f"-I{repo_root / 'schema/include'}",
             f"-I{pm4_dir / 'include'}",
+            f"-I{repo_root / 'cpp/pm4-a830/include'}",
+            f"-I{repo_root / 'cpp/pm4-a8xx/include'}",
             f"-I{pm4_dir / 'third_party/mesa-registers/generated'}",
             f"-I{objc_dir}",
             *([f"-I{repo_root / 'cpp/air-to-nir/include'}"] if with_air else []),
@@ -127,9 +136,10 @@ def main() -> int:
         objc_flags = ["-fobjc-arc", "-Wno-deprecated-declarations"]
 
         objs: list[str] = []
-        for src_rel in PM4_SOURCES:
-            obj = td_path / (Path(src_rel).stem + ".o")
-            run(clang + ["-c", str(pm4_dir / src_rel), "-o", str(obj)])
+        for idx, src_rel in enumerate(PM4_SOURCES):
+            src_path = repo_root / src_rel
+            obj = td_path / f"pm4_{idx}_{src_path.stem}.o"
+            run(clang + ["-c", str(src_path), "-o", str(obj)])
             objs.append(str(obj))
         for src in (objc_dir / "NativeAdrenoMetalV2.mm", objc_dir / "tests/nmv2_objc_runtime_test.mm"):
             obj = td_path / (src.stem + ".o")

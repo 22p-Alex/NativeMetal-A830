@@ -10900,6 +10900,9 @@ struct NMV2ThreadPtrScope {
     uint32_t _pendingSubmitCount;                        // Ready + running CB count (protected by _queueCond)
     uint32_t _pendingEventWaitSubmitCount;               // Ready + running CBs with _waitFlagAtCommit (protected by _queueCond)
     uint32_t _queueCondWaiters;                          // Active _queueCond wait count (protected by _queueCond)
+    NSCondition *_cbSlotCond;                            // Wave E-1 Item 3: leaf lock for maxCommandBufferCount backpressure
+    NSUInteger _activeCommandBufferCount;                // Uncompleted/unreleased CBs on this queue (protected by _cbSlotCond)
+    uint32_t _cbSlotWaiters;                             // Threads waiting for a CB slot (protected by _cbSlotCond)
     NSUInteger _maxCommandBufferCount;
     NSUInteger _gpuPriority;
     NSUInteger _bgPriority;
@@ -10940,6 +10943,8 @@ struct NMV2ThreadPtrScope {
 - (void)_takeOverReadyOnSubmitQueueUpTo:(NMV2CommandBuffer *)targetCb;
 - (void)_drainSubmitWorker;
 - (void)_waitForPendingSubmits;
+- (void)_acquireCommandBufferSlot;
+- (void)_releaseCommandBufferSlot;
 @end
 
 @interface NMV2PendingEventOp : NSObject {
@@ -11098,6 +11103,7 @@ struct NMV2RenderSlotTable {
     const void *_resolvedCallbackQueuePtr;
     BOOL _submitDone;
     std::atomic<bool> _submitDoneAtomic;
+    std::atomic<bool> _queueSlotHeld; // Wave E-1 Item 3: at-most-once slot release on completion or dealloc
     uint32_t _waitCondWaiters;
     BOOL _gpuFenceRetired;            // #510 F1: GPU fence + direct lease retired on _completionQueue
     BOOL _completionStatePublished;
@@ -11197,14 +11203,17 @@ struct NMV2RenderSlotTable {
                                 deviceState:(NMV2DeviceState *)capturedState;
 @end
 
-static void nm_v2_refresh_converted_ycbcr_box(NMV2YCbCrConvBox *conv, NMV2CommandBuffer *curCb);
-static inline void nm_v2_maybe_refresh_ycbcr_texture(__unsafe_unretained NMV2Texture *t,
-                                                     __unsafe_unretained NMV2CommandBuffer *curCb) {
-    if (!t) return;
+static NMV2Texture *nm_v2_refresh_converted_ycbcr_box(NMV2YCbCrConvBox *conv,
+                                                      NMV2Texture *origTex,
+                                                      NMV2CommandBuffer *curCb);
+static inline NMV2Texture *nm_v2_maybe_refresh_ycbcr_texture(__unsafe_unretained NMV2Texture *t,
+                                                             __unsafe_unretained NMV2CommandBuffer *curCb) {
+    if (!t) return nil;
     NMV2YCbCrConvBox *ycbcrConv = t->_ycbcrConv ?: (t->_parentTexture ? t->_parentTexture->_ycbcrConv : nil);
     if (__builtin_expect(ycbcrConv != nil, 0)) {
-        nm_v2_refresh_converted_ycbcr_box(ycbcrConv, curCb);
+        return nm_v2_refresh_converted_ycbcr_box(ycbcrConv, t, curCb);
     }
+    return t;
 }
 
 static BOOL nm_v2_cb_data_arena_slice_fast(
@@ -18999,8 +19008,8 @@ static void nm_v2_argbuf_add_struct_slots(MTLStructType *st, uint64_t baseOff,
         return;
     }
     if (![(id)texture isKindOfClass:[NMV2Texture class]]) return;
-    NMV2Texture *nt = (NMV2Texture *)texture;
-    nm_v2_maybe_refresh_ycbcr_texture(nt, nil);
+    NMV2Texture *nt = nm_v2_maybe_refresh_ycbcr_texture((NMV2Texture *)texture, nil);
+    if (!nt) return;
     const uint64_t rid = [nt gpuResourceID]._impl;
     [self _writeHandle:rid expectedKind:kNMV2ArgBufTexture atIndex:index];
 }
@@ -20359,6 +20368,7 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
     _bgPriority = 3;  // Low (Ring 1)
     _executionEnabled = YES;
     _queueCond = [[NSCondition alloc] init];
+    _cbSlotCond = [[NSCondition alloc] init];
     _enqueuedOrder = [[NSMutableArray alloc] init];
     _readyToSubmit = [[NSMutableArray alloc] init];
     _inFlightCommitted = [[NSMutableSet alloc] init];
@@ -20907,15 +20917,51 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
     }
     [_queueCond unlock];
 }
+- (void)_acquireCommandBufferSlot {
+    const NSUInteger limit = _maxCommandBufferCount ? _maxCommandBufferCount : 64u;
+    // Never block the queue's own submit executor (prevents self-deadlock if internal code
+    // allocates a CB while draining submits).
+    const BOOL bypassWait = ([self _isOnSubmitQueue] ||
+                             tNMV2ActiveSubmitQueue == (__bridge const void *)self);
+    [_cbSlotCond lock];
+    if (!bypassWait) {
+        while (_activeCommandBufferCount >= limit) {
+            _cbSlotWaiters += 1u;
+            [_cbSlotCond wait];
+            _cbSlotWaiters -= 1u;
+        }
+    }
+    _activeCommandBufferCount += 1u;
+    [_cbSlotCond unlock];
+}
+- (void)_releaseCommandBufferSlot {
+    [_cbSlotCond lock];
+    if (_activeCommandBufferCount > 0u) {
+        _activeCommandBufferCount -= 1u;
+    }
+    if (_cbSlotWaiters > 0u) {
+        [_cbSlotCond broadcast];
+    }
+    [_cbSlotCond unlock];
+}
 - (id<MTLCommandBuffer>)commandBuffer {
     static std::atomic<uint64_t> gNmV2NextCbSeqId{1ULL};
     NMV2DeviceState *st = nm_v2_state(_device);
     if (!st || !st->_dev) return nil;
+    // Wave E-1 Item 3: honor `maxCommandBufferCount` backpressure via leaf `_cbSlotCond`.
+    // Slot is released at-most-once in `_markCompletionStatePublished` (BEFORE user
+    // `addCompletedHandler:` blocks run) or in `NMV2CommandBuffer -dealloc` (uncommitted CBs).
+    [self _acquireCommandBufferSlot];
     NMV2CommandBuffer *cb = [[NMV2CommandBuffer alloc] init];
+    if (!cb) {
+        [self _releaseCommandBufferSlot];
+        return nil;
+    }
     cb->_device = _device;
     cb->_deviceState = st;
     cb->_backendBox = st->_backendBox;
     cb->_queue = self;
+    cb->_queueSlotHeld.store(true, std::memory_order_release);
     cb->_cbSeqId = gNmV2NextCbSeqId.fetch_add(1ULL, std::memory_order_relaxed);
     cb->_status = MTLCommandBufferStatusNotEnqueued;
     cb->_retainedReferences = YES;
@@ -21175,11 +21221,20 @@ static void nm_v2_residency_latch_gpu_written(NSArray<id<MTLAllocation>> *allocs
     if (_waitCondWaiters > 0u) [_waitCond broadcast];
     [_waitCond unlock];
 }
+- (void)_releaseQueueSlotIfNeeded {
+    if (_queueSlotHeld.exchange(false, std::memory_order_acq_rel)) {
+        [_queue _releaseCommandBufferSlot];
+    }
+}
 - (void)_markCompletionStatePublished {
     [_waitCond lock];
     _completionStatePublished = YES;
     if (_waitCondWaiters > 0u) [_waitCond broadcast];
     [_waitCond unlock];
+    // Wave E-1 Item 3: release queue backpressure slot strictly AFTER unlocking `_waitCond`
+    // and strictly BEFORE `_startCompletedDeliveryOnQueue:` runs user `addCompletedHandler:` blocks,
+    // so creating a new command buffer inside a completion handler cannot deadlock.
+    [self _releaseQueueSlotIfNeeded];
 }
 - (void)_markScheduledHandlersDoneWithQueue:(dispatch_queue_t)cbQ {
     [_waitCond lock];
@@ -21196,6 +21251,7 @@ static void nm_v2_residency_latch_gpu_written(NSArray<id<MTLAllocation>> *allocs
     _completedHandlersDone = YES;
     if (_waitCondWaiters > 0u) [_waitCond broadcast];
     [_waitCond unlock];
+    [self _releaseQueueSlotIfNeeded];
 }
 // Handlers for the queue's own `_callbackQueue` run on its real-time callback executor when it has one;
 // a client-set completionQueue is always used as is.
@@ -25042,6 +25098,7 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
     return enc;
 }
 - (void)dealloc {
+    [self _releaseQueueSlotIfNeeded];
     if (_committedShadowWriteRoots.count > 0 || _committedDirectWriteId != 0ULL) {
         NMV2DeviceState *st = nm_v2_state(_device);
         if (st) {
@@ -25631,9 +25688,9 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         sourceSize.depth == 0) {
         return;
     }
-    NMV2Texture *s = (NMV2Texture *)sourceTexture;
+    NMV2Texture *s = nm_v2_maybe_refresh_ycbcr_texture((NMV2Texture *)sourceTexture, _cmdBuf);
     NMV2Texture *d = (NMV2Texture *)destinationTexture;
-    nm_v2_maybe_refresh_ycbcr_texture(s, _cmdBuf);
+    if (!s) return;
     if (d->_isImmutableGpuRo) {
         NMV2_LOCK(_cmdBuf) {
             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
@@ -26768,9 +26825,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         }
         return;
     }
-    NMV2Texture *s = (NMV2Texture *)sourceTexture;
+    NMV2Texture *s = nm_v2_maybe_refresh_ycbcr_texture((NMV2Texture *)sourceTexture, _cmdBuf);
     NMV2Buffer *d = (NMV2Buffer *)destinationBuffer;
-    nm_v2_maybe_refresh_ycbcr_texture(s, _cmdBuf);
+    if (!s) return;
     if (d->_isGpuRo) {
         NMV2_LOCK(_cmdBuf) {
             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: cannot write GPU read-only destination buffer");
@@ -27646,7 +27703,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     }
     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
     if (!t) return;
-    nm_v2_maybe_refresh_ycbcr_texture(t, _cmdBuf);
+    NMV2Texture *ycbcrStrong = nil;
+    if (__builtin_expect(t->_ycbcrConv != nil || (t->_parentTexture && t->_parentTexture->_ycbcrConv != nil), 0)) {
+        ycbcrStrong = nm_v2_maybe_refresh_ycbcr_texture(t, _cmdBuf);
+        if (ycbcrStrong) t = ycbcrStrong;
+    }
     if (_boundTextures[index] == t) return;
     _boundTextures[index] = t;
     if (index < 64u) _csTexMaskLo |= (1ULL << (uint32_t)index);
@@ -28860,6 +28921,24 @@ struct NMV2YCbCrGpuPipeline {
     bool initialized;
 };
 
+// Wave E-1 Item 4 (+ New Finding 1): Lazy double-buffered YCbCr backing slots.
+// Slot 0 points weakly at the primary (rawTex, retTex) owned by the caller (no retain cycle).
+// Slot 1 starts nil (0 extra VRAM in the 99.9% single-queue path) and is lazily allocated only
+// when a refresh arrives while Slot 0 still has an unsubmitted CB reader (cross-queue, uncommitted,
+// same-CB, or blocked behind `_pendingEventWaitSubmitCount > 0`) or an `MTLArgumentEncoder` bind.
+struct NMV2YCbCrWeakCbRef {
+    __weak NMV2CommandBuffer *cb;
+    uint64_t seqId;
+};
+struct NMV2YCbCrBackingSlot {
+    __weak NMV2Texture *weakRawTex;
+    __weak NMV2Texture *weakRetTex;
+    NMV2Texture *strongRawTex;
+    NMV2Texture *strongRetTex;
+    bool argEncoded = false;
+    std::vector<NMV2YCbCrWeakCbRef> readers;
+};
+
 @interface NMV2YCbCrConvBox : NSObject {
 @public
     uint32_t _surfaceId;
@@ -28868,12 +28947,16 @@ struct NMV2YCbCrGpuPipeline {
     uint32_t _seed;
     uint64_t _sum;
     bool _sumValid;
+    bool _srgb;
     unsigned _bits;
+    size_t _width;
+    size_t _height;
+    uint8_t _activeSlot;
     IOSurfaceRef _source;
     NMV2YCbCrGpuParams _params;
     id<MTLTexture> _yTex;
     id<MTLTexture> _uvTex;
-    __weak id<MTLTexture> _rawTex;
+    NMV2YCbCrBackingSlot _slots[2];
     __weak id<MTLDevice> _device;
     uint64_t _lastCheckedCb;
     std::mutex _lock;
@@ -28902,7 +28985,12 @@ static std::atomic<uint64_t> gNmV2YCbCrStatMade{0ULL};
 static std::atomic<uint64_t> gNmV2YCbCrStatReused{0ULL};
 static std::atomic<uint64_t> gNmV2YCbCrStatSeedRefresh{0ULL};
 static std::atomic<uint64_t> gNmV2YCbCrStatSumRefresh{0ULL};
+static std::atomic<uint64_t> gNmV2YCbCrStatAltAlloc{0ULL};
 static thread_local bool gNmV2InYCbCrGpuPass = false;
+
+extern "C" uint64_t nm_v2_diag_ycbcr_alt_alloc_count(void) {
+    return gNmV2YCbCrStatAltAlloc.load(std::memory_order_relaxed);
+}
 
 static bool nm_v2_ensure_ycbcr_gpu_pipeline(id<MTLDevice> device,
                                             id<MTLRenderPipelineState> *outPso8,
@@ -29011,13 +29099,44 @@ static bool nm_v2_ycbcr_content_hash(IOSurfaceRef surface, uint64_t *outHash) {
     return true;
 }
 
+static bool nm_v2_alloc_ycbcr_backing_pair(id<MTLDevice> device,
+                                           unsigned bits,
+                                           bool srgb,
+                                           size_t width,
+                                           size_t height,
+                                           NMV2Texture * __strong *outRaw,
+                                           NMV2Texture * __strong *outRet) {
+    if (!device || !outRaw || !outRet || width == 0u || height == 0u) return false;
+    const MTLPixelFormat rawFmt = (bits == 8u) ? MTLPixelFormatRGBA8Unorm : MTLPixelFormatRGB10A2Unorm;
+    MTLTextureDescriptor *tdOut = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:rawFmt
+                                                                                     width:width
+                                                                                    height:height
+                                                                                 mipmapped:NO];
+    tdOut.storageMode = MTLStorageModePrivate;
+    tdOut.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget |
+                  (srgb ? MTLTextureUsagePixelFormatView : 0u);
+    id<MTLTexture> rawTex = [device newTextureWithDescriptor:tdOut];
+    if (!rawTex) return false;
+    id<MTLTexture> retTex = srgb
+        ? [rawTex newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB]
+        : rawTex;
+    if (!retTex) return false;
+    NMV2Texture *rawObj = nm_v2_as_texture(rawTex);
+    NMV2Texture *retObj = nm_v2_as_texture(retTex);
+    if (!rawObj || !retObj) return false;
+    *outRaw = rawObj;
+    *outRet = retObj;
+    return true;
+}
+
 static bool nm_v2_gpu_convert_ycbcr_planes(id<MTLDevice> device,
                                            id<MTLTexture> yTex,
                                            id<MTLTexture> uvTex,
                                            id<MTLTexture> rawTex,
                                            unsigned bits,
                                            const NMV2YCbCrGpuParams &params,
-                                           NMV2CommandBuffer *curCb) {
+                                           NMV2CommandBuffer *curCb,
+                                           bool drainCurCbQueue) {
     if (!device || !yTex || !uvTex || !rawTex || gNmV2InYCbCrGpuPass) return false;
     gNmV2InYCbCrGpuPass = true;
     struct Guard { ~Guard() { gNmV2InYCbCrGpuPass = false; } } guard;
@@ -29025,12 +29144,18 @@ static bool nm_v2_gpu_convert_ycbcr_planes(id<MTLDevice> device,
     if (!st) return false;
     id<MTLRenderPipelineState> pso8 = nil, pso10 = nil;
     id<MTLSamplerState> samp = nil;
+#if defined(NM_V2_HOST_TEST) && defined(NM_V2_NO_AIR_COMPILER)
+    // Host ObjC++ tests without the AIR compiler cannot compile the embedded YCbCr metallib,
+    // so run the full conversion queue/pass/submit path using a clear-only pass into `rawTex`.
+    const bool useHostNoAirStub = !nm_v2_ensure_ycbcr_gpu_pipeline(device, &pso8, &pso10, &samp);
+#else
     if (!nm_v2_ensure_ycbcr_gpu_pipeline(device, &pso8, &pso10, &samp)) return false;
+    constexpr bool useHostNoAirStub = false;
+#endif
     id<MTLCommandQueue> q = [st _internalUploadQueueForDevice:device];
     if (!q) return false;
-    // Drain any prior async submits on `curCb->_queue` so earlier frames that sampled `rawTex`
-    // reach the kernel ring strictly BEFORE `cb` overwrites `rawTex` in-place.
-    if (curCb && curCb->_queue && curCb->_queue != q) {
+    // Drain any prior async submits on `curCb->_queue` when reusing the same backing texture in-place.
+    if (drainCurCbQueue && curCb && curCb->_queue && curCb->_queue != q) {
         [curCb->_queue _waitForPendingSubmits];
     }
     id<MTLCommandBuffer> cb = [q commandBuffer];
@@ -29042,29 +29167,63 @@ static bool nm_v2_gpu_convert_ycbcr_planes(id<MTLDevice> device,
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
     id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
     if (!enc) return false;
-    const NSUInteger rw = rawTex.width;
-    const NSUInteger rh = rawTex.height;
-    [enc setViewport:(MTLViewport){0.0, 0.0, (double)rw, (double)rh, 0.0, 1.0}];
-    [enc setScissorRect:(MTLScissorRect){0u, 0u, rw, rh}];
-    [enc setRenderPipelineState:(bits == 8u ? pso8 : pso10)];
-    [enc setFragmentTexture:yTex atIndex:0];
-    [enc setFragmentTexture:uvTex atIndex:1];
-    [enc setFragmentSamplerState:samp atIndex:0];
-    [enc setFragmentBytes:&params length:sizeof(params) atIndex:0];
-    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    if (!useHostNoAirStub) {
+        const NSUInteger rw = rawTex.width;
+        const NSUInteger rh = rawTex.height;
+        [enc setViewport:(MTLViewport){0.0, 0.0, (double)rw, (double)rh, 0.0, 1.0}];
+        [enc setScissorRect:(MTLScissorRect){0u, 0u, rw, rh}];
+        [enc setRenderPipelineState:(bits == 8u ? pso8 : pso10)];
+        [enc setFragmentTexture:yTex atIndex:0];
+        [enc setFragmentTexture:uvTex atIndex:1];
+        [enc setFragmentSamplerState:samp atIndex:0];
+        [enc setFragmentBytes:&params length:sizeof(params) atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    }
     [enc endEncoding];
     // Same-process queues share the device GPU ring FIFO. `commitAndWaitUntilSubmitted` guarantees
     // kernel submission strictly before `curCb` submits, without blocking for GPU completion.
     return [(NMV2CommandBuffer *)cb commitAndWaitUntilSubmitted] ? true : false;
 }
 
-static void nm_v2_refresh_converted_ycbcr_box(NMV2YCbCrConvBox *conv, NMV2CommandBuffer *curCb) {
-    if (!conv || gNmV2InYCbCrGpuPass) return;
-    // Hold `conv->_lock` across check + convert + state commit so concurrent binds cannot observe
-    // a prematurely updated hash/seed before `cb_conv` reaches the GPU ring, and failed converts retry.
+static NMV2Texture *nm_v2_refresh_converted_ycbcr_box(NMV2YCbCrConvBox *conv,
+                                                      NMV2Texture *origTex,
+                                                      NMV2CommandBuffer *curCb) {
+    if (!conv || gNmV2InYCbCrGpuPass) return origTex;
+    // Hold `conv->_lock` across check + slot selection + convert + state commit so concurrent binds
+    // cannot observe a prematurely updated hash/seed or overwrite an unsubmitted reader's backing slot.
     // Lock hierarchy: `conv->_lock` -> `gNmV2ConvertedYCbCrLock` (never inverted).
     std::lock_guard<std::mutex> lock(conv->_lock);
-    if (!conv->_source) return;
+    if (!conv->_source) return origTex;
+
+    auto slotRawTex = [&](uint8_t idx) -> NMV2Texture * {
+        return (idx == 0u) ? conv->_slots[0].weakRawTex : conv->_slots[1].strongRawTex;
+    };
+    auto slotRetTex = [&](uint8_t idx) -> NMV2Texture * {
+        return (idx == 0u) ? conv->_slots[0].weakRetTex : conv->_slots[1].strongRetTex;
+    };
+
+    NMV2Texture *slot0Raw = slotRawTex(0u);
+    NMV2Texture *slot0Ret = slotRetTex(0u);
+    const bool canSwapBacking = (origTex == slot0Ret || origTex == slot0Raw);
+    const bool wantRaw = (origTex == slot0Raw && slot0Raw != slot0Ret);
+    auto pickBacking = [&](uint8_t idx) -> NMV2Texture * {
+        if (!canSwapBacking) return origTex;
+        NMV2Texture *chosen = wantRaw ? slotRawTex(idx) : slotRetTex(idx);
+        return chosen ?: origTex;
+    };
+    auto recordReader = [&](uint8_t idx) {
+        NMV2YCbCrBackingSlot &slot = conv->_slots[idx];
+        if (!curCb) {
+            slot.argEncoded = true;
+            return;
+        }
+        const uint64_t seq = curCb->_cbSeqId;
+        for (const auto &entry : slot.readers) {
+            if (entry.seqId == seq) return;
+        }
+        slot.readers.push_back(NMV2YCbCrWeakCbRef{curCb, seq});
+    };
+
     const uint64_t cbSeq = curCb ? curCb->_cbSeqId : 0ULL;
     const uint32_t seed = IOSurfaceGetSeed(conv->_source);
     bool needRefresh = false;
@@ -29076,49 +29235,147 @@ static void nm_v2_refresh_converted_ycbcr_box(NMV2YCbCrConvBox *conv, NMV2Comman
         sumOk = nm_v2_ycbcr_content_hash(conv->_source, &sum);
         needRefresh = true;
         fromSeed = true;
-    } else {
-        if (cbSeq != 0ULL && conv->_lastCheckedCb == cbSeq) return;
+    } else if (!(cbSeq != 0ULL && conv->_lastCheckedCb == cbSeq)) {
         sumOk = nm_v2_ycbcr_content_hash(conv->_source, &sum);
         if (!conv->_sumValid || !sumOk || sum != conv->_sum) {
             needRefresh = true;
         } else {
             conv->_lastCheckedCb = cbSeq;
-            return;
         }
+    }
+
+    if (!needRefresh) {
+        const uint8_t active = canSwapBacking ? conv->_activeSlot : 0u;
+        recordReader(active);
+        return pickBacking(active);
     }
 
     id<MTLDevice> dev = conv->_device;
     id<MTLTexture> yTex = conv->_yTex;
     id<MTLTexture> uvTex = conv->_uvTex;
-    id<MTLTexture> rawTex = conv->_rawTex;
-    if (needRefresh && dev && yTex && uvTex && rawTex) {
-        if (nm_v2_gpu_convert_ycbcr_planes(dev, yTex, uvTex, rawTex, conv->_bits, conv->_params, curCb)) {
-            conv->_seed = seed;
-            if (sumOk) {
-                conv->_sum = sum;
-                conv->_sumValid = true;
-            } else {
-                conv->_sumValid = false;
-            }
-            conv->_lastCheckedCb = cbSeq;
-            const uint64_t total = fromSeed
-                ? gNmV2YCbCrStatSeedRefresh.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL
-                : gNmV2YCbCrStatSumRefresh.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
-            if (nm_v2_diag_trace_enabled() && (total % 180ULL) == 1ULL) {
-                size_t liveCnt = 0;
-                {
-                    std::lock_guard<std::mutex> gLock(gNmV2ConvertedYCbCrLock);
-                    liveCnt = gNmV2YCbCrLive.size();
+    if (!dev || !yTex || !uvTex) {
+        const uint8_t active = canSwapBacking ? conv->_activeSlot : 0u;
+        recordReader(active);
+        return pickBacking(active);
+    }
+
+    NMV2DeviceState *st = nm_v2_state(dev);
+    id<MTLCommandQueue> uploadQ = st ? [st _internalUploadQueueForDevice:dev] : nil;
+    const NSUInteger uploadPriority =
+        (uploadQ && [uploadQ isKindOfClass:[NMV2CommandQueue class]])
+            ? ((NMV2CommandQueue *)uploadQ)->_gpuPriority
+            : 2u;
+
+    auto pruneReaders = [&](uint8_t idx, bool *outNeedSameQueueDrain) {
+        NMV2YCbCrBackingSlot &slot = conv->_slots[idx];
+        bool needDrain = false;
+        size_t wIdx = 0;
+        for (size_t i = 0; i < slot.readers.size(); ++i) {
+            NMV2CommandBuffer *r = slot.readers[i].cb;
+            if (!r) continue;
+            const bool submitted = r->_submitDoneAtomic.load(std::memory_order_acquire);
+            if (submitted) {
+                // Same priority ring guarantees kernel GPU FIFO ordering after `r`.
+                // If `r` ran on a different priority ring, keep it busy until GPU completion.
+                const bool diffPriority =
+                    (r->_queue && r->_queue->_gpuPriority != uploadPriority);
+                if (!diffPriority || r->_status >= MTLCommandBufferStatusCompleted) {
+                    continue;
                 }
-                nm_v2_tracef("TRC ycbcr_gpu refresh: made=%llu reused=%llu seedRef=%llu sumRef=%llu live=%zu fmt=%u",
-                             (unsigned long long)gNmV2YCbCrStatMade.load(std::memory_order_relaxed),
-                             (unsigned long long)gNmV2YCbCrStatReused.load(std::memory_order_relaxed),
-                             (unsigned long long)gNmV2YCbCrStatSeedRefresh.load(std::memory_order_relaxed),
-                             (unsigned long long)gNmV2YCbCrStatSumRefresh.load(std::memory_order_relaxed),
-                             liveCnt, conv->_format);
+            } else if (curCb && r != curCb && r->_queue == curCb->_queue && r->_committedFlag) {
+                needDrain = true;
+            }
+            if (wIdx != i) slot.readers[wIdx] = std::move(slot.readers[i]);
+            ++wIdx;
+        }
+        slot.readers.resize(wIdx);
+        if (outNeedSameQueueDrain) *outNeedSameQueueDrain = needDrain;
+    };
+
+    const uint8_t curSlot = canSwapBacking ? conv->_activeSlot : 0u;
+    bool needSameQueueDrain = false;
+    pruneReaders(curSlot, &needSameQueueDrain);
+    bool drainedSameQueue = false;
+    if (needSameQueueDrain && curCb && curCb->_queue && curCb->_queue != uploadQ) {
+        [curCb->_queue _waitForPendingSubmits];
+        drainedSameQueue = true;
+        pruneReaders(curSlot, nullptr);
+    }
+
+    uint8_t targetSlot = curSlot;
+    const bool curSlotBusy = !conv->_slots[curSlot].readers.empty() || conv->_slots[curSlot].argEncoded;
+    if (canSwapBacking && curSlotBusy) {
+        const uint8_t otherSlot = curSlot ^ 1u;
+        pruneReaders(otherSlot, nullptr);
+        if (otherSlot == 1u && !conv->_slots[1].strongRawTex) {
+            NMV2Texture *altRaw = nil;
+            NMV2Texture *altRet = nil;
+            if (nm_v2_alloc_ycbcr_backing_pair(dev, conv->_bits, conv->_srgb,
+                                               conv->_width, conv->_height, &altRaw, &altRet)) {
+                conv->_slots[1].strongRawTex = altRaw;
+                conv->_slots[1].strongRetTex = altRet;
+                conv->_slots[1].argEncoded = false;
+                conv->_slots[1].readers.clear();
+                gNmV2YCbCrStatAltAlloc.fetch_add(1ULL, std::memory_order_relaxed);
+            }
+        }
+        if (conv->_slots[otherSlot].readers.empty() && slotRawTex(otherSlot) != nil) {
+            targetSlot = otherSlot;
+        } else {
+            // Both slots still have live unsubmitted CB readers (triple conflict): allocate a
+            // fresh Slot 1 backing pair. Earlier Slot 1 readers hold strong references in their
+            // `_retainedObjects` until GPU completion, so replacing Slot 1 never frees them early.
+            NMV2Texture *freshRaw = nil;
+            NMV2Texture *freshRet = nil;
+            if (nm_v2_alloc_ycbcr_backing_pair(dev, conv->_bits, conv->_srgb,
+                                               conv->_width, conv->_height, &freshRaw, &freshRet)) {
+                conv->_slots[1].strongRawTex = freshRaw;
+                conv->_slots[1].strongRetTex = freshRet;
+                conv->_slots[1].argEncoded = false;
+                conv->_slots[1].readers.clear();
+                gNmV2YCbCrStatAltAlloc.fetch_add(1ULL, std::memory_order_relaxed);
+                targetSlot = 1u;
             }
         }
     }
+
+    NMV2Texture *targetRaw = slotRawTex(targetSlot);
+    if (targetRaw &&
+        nm_v2_gpu_convert_ycbcr_planes(dev, yTex, uvTex, targetRaw, conv->_bits, conv->_params,
+                                       curCb, (targetSlot == curSlot) && !drainedSameQueue)) {
+        conv->_activeSlot = targetSlot;
+        conv->_seed = seed;
+        if (sumOk) {
+            conv->_sum = sum;
+            conv->_sumValid = true;
+        } else {
+            conv->_sumValid = false;
+        }
+        conv->_lastCheckedCb = cbSeq;
+        conv->_slots[targetSlot].argEncoded = false;
+        recordReader(targetSlot);
+        const uint64_t total = fromSeed
+            ? gNmV2YCbCrStatSeedRefresh.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL
+            : gNmV2YCbCrStatSumRefresh.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
+        if (nm_v2_diag_trace_enabled() && (total % 180ULL) == 1ULL) {
+            size_t liveCnt = 0;
+            {
+                std::lock_guard<std::mutex> gLock(gNmV2ConvertedYCbCrLock);
+                liveCnt = gNmV2YCbCrLive.size();
+            }
+            nm_v2_tracef("TRC ycbcr_gpu refresh: made=%llu reused=%llu seedRef=%llu sumRef=%llu altAlloc=%llu live=%zu fmt=%u",
+                         (unsigned long long)gNmV2YCbCrStatMade.load(std::memory_order_relaxed),
+                         (unsigned long long)gNmV2YCbCrStatReused.load(std::memory_order_relaxed),
+                         (unsigned long long)gNmV2YCbCrStatSeedRefresh.load(std::memory_order_relaxed),
+                         (unsigned long long)gNmV2YCbCrStatSumRefresh.load(std::memory_order_relaxed),
+                         (unsigned long long)gNmV2YCbCrStatAltAlloc.load(std::memory_order_relaxed),
+                         liveCnt, conv->_format);
+        }
+        return pickBacking(targetSlot);
+    }
+
+    recordReader(curSlot);
+    return pickBacking(curSlot);
 }
 
 static id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, MTLTextureDescriptor *desc,
@@ -29242,28 +29499,19 @@ static id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, MTLTex
     id<MTLTexture> uvTex = [device newTextureWithDescriptor:tdUV iosurface:surface plane:1];
     if (!yTex || !uvTex) return nil;
 
-    const MTLPixelFormat rawFmt = (bits == 8u) ? MTLPixelFormatRGBA8Unorm : MTLPixelFormatRGB10A2Unorm;
-    MTLTextureDescriptor *tdOut = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:rawFmt
-                                                                                     width:w height:h mipmapped:NO];
-    tdOut.storageMode = MTLStorageModePrivate;
-    tdOut.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget |
-                  (srgb ? MTLTextureUsagePixelFormatView : 0u);
-    id<MTLTexture> rawTex = [device newTextureWithDescriptor:tdOut];
-    if (!rawTex) return nil;
-    id<MTLTexture> retTex = srgb
-        ? [rawTex newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB]
-        : rawTex;
-    if (!retTex) return nil;
+    NMV2Texture *rawObj = nil;
+    NMV2Texture *retObj = nil;
+    if (!nm_v2_alloc_ycbcr_backing_pair(device, bits, srgb, w, h, &rawObj, &retObj)) {
+        return nil;
+    }
 
     // Hash BEFORE initial conversion so any overwrite arriving concurrently triggers a refresh on first bind.
     uint64_t initSum = 0ULL;
     const bool initSumOk = nm_v2_ycbcr_content_hash(surface, &initSum);
-    if (!nm_v2_gpu_convert_ycbcr_planes(device, yTex, uvTex, rawTex, bits, params, nil)) {
+    if (!nm_v2_gpu_convert_ycbcr_planes(device, yTex, uvTex, rawObj, bits, params, nil, false)) {
         return nil;
     }
 
-    NMV2Texture *rawObj = nm_v2_as_texture(rawTex);
-    NMV2Texture *retObj = nm_v2_as_texture(retTex);
     if (rawObj && retObj) {
         NMV2YCbCrConvBox *conv = [[NMV2YCbCrConvBox alloc] init];
         conv->_surfaceId = sid;
@@ -29272,12 +29520,17 @@ static id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, MTLTex
         conv->_seed = seed;
         conv->_sum = initSum;
         conv->_sumValid = initSumOk;
+        conv->_srgb = srgb;
         conv->_bits = bits;
+        conv->_width = w;
+        conv->_height = h;
+        conv->_activeSlot = 0u;
         conv->_source = (IOSurfaceRef)CFRetain(surface);
         conv->_params = params;
         conv->_yTex = yTex;
         conv->_uvTex = uvTex;
-        conv->_rawTex = rawTex;
+        conv->_slots[0].weakRawTex = rawObj;
+        conv->_slots[0].weakRetTex = retObj;
         conv->_device = device;
         conv->_lastCheckedCb = 0ULL;
         rawObj->_ycbcrConv = conv;
@@ -29300,7 +29553,7 @@ static id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, MTLTex
                          w, h, (unsigned long)f, seed);
         }
     }
-    return retTex;
+    return retObj;
 }
 
 @implementation NMV2RenderCommandEncoder
@@ -30083,7 +30336,11 @@ static id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, MTLTex
     }
     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
     if (!t) return;
-    nm_v2_maybe_refresh_ycbcr_texture(t, _cmdBuf);
+    NMV2Texture *ycbcrStrong = nil;
+    if (__builtin_expect(t->_ycbcrConv != nil || (t->_parentTexture && t->_parentTexture->_ycbcrConv != nil), 0)) {
+        ycbcrStrong = nm_v2_maybe_refresh_ycbcr_texture(t, _cmdBuf);
+        if (ycbcrStrong) t = ycbcrStrong;
+    }
     if (_slots->vertexTextures[index] == t) return;
     _slots->vertexTextures[index] = t;
     if (index < 64u) _vsTexMaskLo |= (1ULL << index);
@@ -30249,7 +30506,11 @@ static id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, MTLTex
     }
     __unsafe_unretained NMV2Texture *t = nm_v2_as_texture(texture);
     if (!t) return;
-    nm_v2_maybe_refresh_ycbcr_texture(t, _cmdBuf);
+    NMV2Texture *ycbcrStrong = nil;
+    if (__builtin_expect(t->_ycbcrConv != nil || (t->_parentTexture && t->_parentTexture->_ycbcrConv != nil), 0)) {
+        ycbcrStrong = nm_v2_maybe_refresh_ycbcr_texture(t, _cmdBuf);
+        if (ycbcrStrong) t = ycbcrStrong;
+    }
     if (_slots->fragmentTextures[index] == t) return;
     _slots->fragmentTextures[index] = t;
     if (index < 64u) _fsTexMaskLo |= (1ULL << index);

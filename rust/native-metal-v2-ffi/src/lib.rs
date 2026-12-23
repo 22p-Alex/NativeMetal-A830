@@ -1076,6 +1076,14 @@ pub struct NmV2Device {
     /// Cross-pass persistent Hardware LRZ slot tracker (acquired ONLY unlocked in Phase 2).
     #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
     lrz_tracker: Mutex<NmPm4LrzTracker>,
+    /// True when backend uses single-slot ordinary client admission (`!is_ws_process` on A830).
+    single_slot_active: AtomicBool,
+    /// Serializes single-slot unlocked `WAIT_FENCE` + Phase 3 submit so multiple app queues
+    /// submit in FIFO order without holding `inner` across kernel GPU waits.
+    /// Strict lock hierarchy: `single_slot_submit_lock` -> `inner` -> leaf locks.
+    single_slot_submit_lock: Mutex<()>,
+    #[cfg(any(test, feature = "host-mock"))]
+    slot_wait_hook: Mutex<Option<Arc<dyn Fn(u64, u64) -> Result<(), i32> + Send + Sync>>>,
     inner: Mutex<DeviceInner>,
 }
 
@@ -1176,6 +1184,117 @@ impl NmV2Device {
             }
         }
     }
+
+    /// Wave E-1 (Item 7): Acquire `self.inner` for Phase 3 submission after waiting for any
+    /// pending `single_slot` fence OUTSIDE `self.inner.lock()` so concurrent threads allocating
+    /// BOs, importing IOSurfaces, or writing UBOs are never blocked for a full GPU frame.
+    fn wait_single_slot_unlocked_and_lock(
+        &self,
+        timeout_ns: u64,
+    ) -> Result<std::sync::MutexGuard<'_, DeviceInner>, i32> {
+        loop {
+            let mut g = self.inner.lock().map_err(|_| NM_V2_ERR_FAULT)?;
+            let Some(prev) = g.backend.pending_slot_fence() else {
+                return Ok(g);
+            };
+            if self.retired_fence.load(Ordering::Acquire) >= prev.value
+                || g.last_completed_fence >= prev.value
+            {
+                g.backend.clear_slot_fence_if_reached(prev);
+                return Ok(g);
+            }
+            #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+            {
+                if prev.value <= u32::MAX as u64 {
+                    if let Some(sp_ptr) = self.status_page_ptr {
+                        if let Some((flags, submitted, global_retired, _)) =
+                            XnuAdrenoBackend::<ActiveTransport>::peek_status_page_retired(sp_ptr)
+                        {
+                            let f32v = prev.value as u32;
+                            if (flags & backend_xnu_adreno::abi::status_page::FLAG_POISONED) == 0
+                                && (submitted.wrapping_sub(f32v) as i32) >= 0
+                                && (global_retired.wrapping_sub(f32v) as i32) >= 0
+                            {
+                                let retire_to = u64::from(global_retired)
+                                    .min(g.last_submitted_fence)
+                                    .max(prev.value);
+                                let rf = NmFenceToken::new(
+                                    prev.backend_kind,
+                                    prev.ctx_id,
+                                    prev.generation,
+                                    retire_to,
+                                );
+                                g.retire_completed_fences_up_to(retire_to, rf);
+                                g.last_completed_fence = g.last_completed_fence.max(retire_to);
+                                g.backend.clear_slot_fence_if_reached(rf);
+                                self.retired_fence
+                                    .store(g.last_completed_fence, Ordering::Release);
+                                return Ok(g);
+                            }
+                        }
+                    }
+                }
+                if let Some((connect, selector)) = self.wait_fence_handle {
+                    // Release `self.inner` BEFORE sleeping in kernel `WAIT_FENCE`!
+                    drop(g);
+                    match backend_xnu_adreno::transport::iokit::wait_fence_tunnel_raw(
+                        connect,
+                        selector,
+                        prev.value,
+                        timeout_ns,
+                    ) {
+                        Ok(()) => {
+                            let mut g2 = self.inner.lock().map_err(|_| NM_V2_ERR_FAULT)?;
+                            g2.retire_completed_fences_up_to(prev.value, prev);
+                            g2.last_completed_fence = g2.last_completed_fence.max(prev.value);
+                            g2.backend.clear_slot_fence_if_reached(prev);
+                            if g2.backend.poll_status().is_ok() {
+                                self.retired_fence
+                                    .store(g2.last_completed_fence, Ordering::Release);
+                            } else {
+                                g2.sync_registry_generation();
+                                self.retired_fence.store(0, Ordering::Release);
+                            }
+                            continue;
+                        }
+                        Err(e) => {
+                            if let Ok(mut g2) = self.inner.lock() {
+                                g2.last_error = format!("single_slot unlocked wait failed: {:?}", e);
+                            }
+                            return Err(NM_V2_ERR_BACKEND);
+                        }
+                    }
+                }
+                return Ok(g);
+            }
+            #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
+            {
+                let hook = self.slot_wait_hook.lock().ok().and_then(|h| h.clone());
+                if let Some(h) = hook {
+                    drop(g);
+                    match h(prev.value, timeout_ns) {
+                        Ok(()) => {
+                            let mut g2 = self.inner.lock().map_err(|_| NM_V2_ERR_FAULT)?;
+                            g2.retire_completed_fences_up_to(prev.value, prev);
+                            g2.last_completed_fence = g2.last_completed_fence.max(prev.value);
+                            g2.backend.clear_slot_fence_if_reached(prev);
+                            self.retired_fence
+                                .store(g2.last_completed_fence, Ordering::Release);
+                            continue;
+                        }
+                        Err(rc) => {
+                            if let Ok(mut g2) = self.inner.lock() {
+                                g2.last_error =
+                                    format!("single_slot unlocked wait hook failed: {rc}");
+                            }
+                            return Err(rc);
+                        }
+                    }
+                }
+                return Ok(g);
+            }
+        }
+    }
 }
 
 pub struct NmV2CommandBatch {
@@ -1221,6 +1340,7 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
     let registry = ResourceRegistry::new(backend.address_space_generation(), limits);
     let batch_pools = Arc::new(Mutex::new(BatchPools::default()));
     let retired_fence = Arc::new(AtomicU64::new(0));
+    let single_slot_active = AtomicBool::new(backend.is_single_slot());
     let dev = Box::new(NmV2Device {
         color: backend_xnu_adreno::a830_color_policy(chip_id, info.ubwc_version),
         device_id,
@@ -1239,6 +1359,10 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
         batch_pools: Arc::clone(&batch_pools),
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
         lrz_tracker: Mutex::new(NmPm4LrzTracker::default()),
+        single_slot_active,
+        single_slot_submit_lock: Mutex::new(()),
+        #[cfg(any(test, feature = "host-mock"))]
+        slot_wait_hook: Mutex::new(None),
         inner: Mutex::new(DeviceInner {
             backend,
             registry,
@@ -8747,9 +8871,20 @@ fn batch_commit_impl(
         let seg_res = &borrowed_pm4.0;
 
         let emitted = r3_us(trace);
-        // Phase 3 (locked): Cache maintenance, lease verification, kernel submit, and fence commit.
-        let Ok(mut g) = d.inner.lock() else {
-            return NM_V2_ERR_FAULT;
+        // Phase 3 (locked): Drain any single-slot fence wait OUTSIDE `d.inner.lock()` first so
+        // concurrent app threads are never stalled during a 4-16 ms GPU wait, then take `d.inner`
+        // for cache maintenance, lease verification, kernel submit, and fence commit.
+        let _slot_submit_guard = if d.single_slot_active.load(Ordering::Acquire) {
+            match d.single_slot_submit_lock.lock() {
+                Ok(guard) => Some(guard),
+                Err(_) => return NM_V2_ERR_FAULT,
+            }
+        } else {
+            None
+        };
+        let mut g = match d.wait_single_slot_unlocked_and_lock(5_000_000_000) {
+            Ok(guard) => guard,
+            Err(rc) => return rc,
         };
         let locked = r3_us(trace);
         d.drain_pending_destroys(&mut g);
@@ -17246,5 +17381,182 @@ mod tests {
             nm_v2_device_destroy(dev);
         }
         assert_eq!(nm_v2_device_border_table(core::ptr::null_mut(), &mut NmV2ResourceInfo::default()), NM_V2_ERR_INVALID_ARG);
+    }
+
+    #[test]
+    fn wave_e1_single_slot_wait_releases_device_inner_mutex() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        assert!(!dev.is_null());
+        unsafe {
+            let d = &*dev;
+            d.inner.lock().unwrap().backend.set_single_slot(true);
+            d.single_slot_active.store(true, Ordering::Release);
+        }
+
+        let mut buf = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::Buffer as u16,
+                4096,
+                4096,
+                0,
+                4096,
+                1,
+                4096,
+                0,
+                &mut buf,
+            ),
+            NM_V2_OK
+        );
+
+        let buf_tok = (buf.token_id, buf.token_generation, buf.token_kind, buf.token_flags);
+        let make_batch =
+            |d_ptr: *mut NmV2Device, tok: (u64, u32, u16, u16)| -> *mut NmV2CommandBatch {
+                let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+                assert_eq!(nm_v2_batch_create(d_ptr, &mut batch), NM_V2_OK);
+                assert_eq!(
+                    nm_v2_batch_use_resource(batch, tok.0, tok.1, tok.2, tok.3, 1),
+                    NM_V2_OK
+                );
+                assert_eq!(nm_v2_batch_fence_sync(batch, 1), NM_V2_OK);
+                batch
+            };
+
+        // 1. First submit succeeds immediately and populates `slot_fence = Some(1)`.
+        let b1 = make_batch(dev, buf_tok);
+        let mut f1 = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, b1, &mut f1), NM_V2_OK);
+        assert_eq!(f1, 1);
+        nm_v2_batch_destroy(b1);
+        unsafe {
+            assert_eq!(
+                (&*dev).inner.lock().unwrap().backend.pending_slot_fence().map(|f| f.value),
+                Some(1)
+            );
+        }
+
+        // 2. Install an unlocked wait hook that pauses Thread 1 inside `WAIT_FENCE` so we can
+        //    prove another thread can acquire `d.inner.lock()` and create/write/destroy BOs freely!
+        let (entered_tx, entered_rx) = mpsc::channel::<u64>();
+        let (release_tx, release_rx) = mpsc::channel::<Result<(), i32>>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let entered_tx = Arc::new(Mutex::new(entered_tx));
+        unsafe {
+            *(&*dev).slot_wait_hook.lock().unwrap() = Some(Arc::new(move |fence, _timeout| {
+                entered_tx.lock().unwrap().send(fence).unwrap();
+                release_rx.lock().unwrap().recv().unwrap()
+            }));
+        }
+
+        let dev_addr = dev as usize;
+        let t1 = std::thread::spawn(move || {
+            let d_ptr = dev_addr as *mut NmV2Device;
+            let b2 = make_batch(d_ptr, buf_tok);
+            let mut f2 = 0u64;
+            let rc = nm_v2_batch_commit(d_ptr, b2, &mut f2);
+            nm_v2_batch_destroy(b2);
+            (rc, f2)
+        });
+
+        // Wait until Thread 1 is blocked inside the unlocked `single_slot` wait for fence 1.
+        let waited_fence = entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("Thread 1 should enter unlocked single_slot wait");
+        assert_eq!(waited_fence, 1);
+
+        // Concurrent main-thread BO alloc + write + read + destroy MUST NOT block on Thread 1!
+        let mut other_buf = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::Buffer as u16,
+                4096,
+                4096,
+                0,
+                4096,
+                1,
+                4096,
+                0,
+                &mut other_buf,
+            ),
+            NM_V2_OK
+        );
+        assert!(!other_buf.cpu_ptr.is_null());
+        unsafe {
+            core::ptr::write_bytes(other_buf.cpu_ptr.cast::<u8>(), 0xABu8, 64);
+        }
+        assert_eq!(
+            nm_v2_resource_mark_cpu_written(
+                dev,
+                other_buf.token_id,
+                other_buf.token_generation,
+                other_buf.token_kind,
+                other_buf.token_flags,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_prepare_cpu_read(
+                dev,
+                other_buf.token_id,
+                other_buf.token_generation,
+                other_buf.token_kind,
+                other_buf.token_flags,
+            ),
+            NM_V2_OK
+        );
+        let readback = unsafe { core::slice::from_raw_parts(other_buf.cpu_ptr.cast::<u8>(), 64) };
+        assert_eq!(readback, &[0xABu8; 64]);
+        assert_eq!(
+            nm_v2_resource_destroy(
+                dev,
+                other_buf.token_id,
+                other_buf.token_generation,
+                other_buf.token_kind,
+                other_buf.token_flags
+            ),
+            NM_V2_OK
+        );
+
+        // Release Thread 1's wait and verify batch 2 completes cleanly with fence 2.
+        release_tx.send(Ok(())).unwrap();
+        let (rc2, f2) = t1.join().unwrap();
+        assert_eq!(rc2, NM_V2_OK);
+        assert_eq!(f2, 2);
+        unsafe {
+            assert_eq!(
+                (&*dev).inner.lock().unwrap().backend.pending_slot_fence().map(|f| f.value),
+                Some(2)
+            );
+        }
+
+        // 3. Failure in unlocked wait must abort submission and keep `slot_fence = Some(2)`.
+        unsafe {
+            *(&*dev).slot_wait_hook.lock().unwrap() = Some(Arc::new(|_fence, _timeout| {
+                Err(NM_V2_ERR_BACKEND)
+            }));
+        }
+        let b3 = make_batch(dev, buf_tok);
+        let mut f3 = 99u64;
+        assert_eq!(nm_v2_batch_commit(dev, b3, &mut f3), NM_V2_ERR_BACKEND);
+        nm_v2_batch_destroy(b3);
+        unsafe {
+            assert_eq!(
+                (&*dev).inner.lock().unwrap().backend.pending_slot_fence().map(|f| f.value),
+                Some(2)
+            );
+            *(&*dev).slot_wait_hook.lock().unwrap() = None;
+        }
+
+        assert_eq!(
+            nm_v2_resource_destroy(dev, buf.token_id, buf.token_generation, buf.token_kind, buf.token_flags),
+            NM_V2_OK
+        );
+        nm_v2_device_destroy(dev);
     }
 }

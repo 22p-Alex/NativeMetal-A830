@@ -748,6 +748,28 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         self.status_page.is_some() && self.status_epoch_valid
     }
 
+    pub fn is_single_slot(&self) -> bool {
+        self.single_slot
+    }
+
+    #[doc(hidden)]
+    pub fn set_single_slot(&mut self, enabled: bool) {
+        self.single_slot = enabled;
+    }
+
+    pub fn pending_slot_fence(&self) -> Option<NmFenceToken> {
+        self.slot_fence
+    }
+
+    pub fn clear_slot_fence_if_reached(&mut self, completed_fence: NmFenceToken) {
+        if self
+            .slot_fence
+            .is_some_and(|f| f.is_reached_by(&completed_fence))
+        {
+            self.slot_fence = None;
+        }
+    }
+
     /// R16-1: Clean only the cache lines covering `[byte_offset, byte_offset + byte_len)`
     /// (clamped to `[0, bo.size_bytes]`) for a CPU-modified BO (e.g., `didModifyRange:` on a
     /// 16 MiB Sodium Managed NoCopy VBO modifying 4 KiB -> 64 `dc cvac` instead of 262,144!).
@@ -5104,6 +5126,43 @@ mod tests {
         assert_eq!(bk_ws.transport().last_mapped_writeback, Some(0));
         assert_eq!(bk_ws.transport().last_mapped_shareability, Some(map_perm::SHARE_OUTER));
         assert_eq!(bk_ws.transport().last_mapped_reserved, Some(map_flag::REQUIRE_UNCACHED));
+    }
+
+    #[cfg(feature = "a830-direct")]
+    #[test]
+    fn y900_stock_flags_5_direct_mode_uses_method5_and_skips_method17() {
+        let mut backend = XnuAdrenoBackend::new(MockXnuTransport::y900_stock_a830(), 1).unwrap();
+        assert_eq!(backend.params.flags, 5);
+        assert!(!backend.manifest_submit_active());
+        assert!(!backend.status_page_active());
+        assert!(!backend.scoped_submit_supported);
+        assert!(!backend.memory_pressure_active());
+        assert!(backend.single_slot);
+
+        // Method 17 is DisplayHold on stock Y900 PianoA830; set_priority must be a safe no-op.
+        backend.set_priority(0, 0).unwrap();
+        assert_eq!(backend.transport().last_priority, None);
+
+        // Submit via submit_ibs_with_manifest must cleanly fall back to legacy Method 5 SUBMIT.
+        let ib = [0x7010_0001u32, 0];
+        let f1 = backend
+            .submit_ibs_with_manifest(&[&ib], &[], None, 1_000_000)
+            .unwrap();
+        assert_eq!(f1.value, 1);
+        assert_eq!(backend.transport().manifest_submit_calls, 0);
+        assert_eq!(backend.transport().manifest_flex_attempts, 0);
+        assert_eq!(backend.transport().submitted_ib_count, 1);
+        assert_eq!(backend.slot_fence, Some(f1));
+
+        // Disallowed query flags in A830 direct mode (e.g. OWNED_COHERENT=2 or SEED=16) must fail.
+        for bad_flags in [2u32, 16, 24, 72] {
+            let mut bad_tr = MockXnuTransport::y900_stock_a830();
+            bad_tr.params_flags = bad_flags;
+            assert!(
+                XnuAdrenoBackend::new(bad_tr, 1).is_err(),
+                "flags={bad_flags} should be rejected in A830 direct mode"
+            );
+        }
     }
 }
 
