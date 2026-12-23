@@ -11212,6 +11212,10 @@ struct NMV2RenderSlotTable {
 static NMV2Texture *nm_v2_refresh_converted_ycbcr_box(NMV2YCbCrConvBox *conv,
                                                       NMV2Texture *origTex,
                                                       NMV2CommandBuffer *curCb);
+static void nm_v2_pin_ycbcr_backings_for_use_resource(NMV2CommandBuffer *cb,
+                                                      NMV2Texture *t,
+                                                      uint32_t isWrite,
+                                                      NSString *errContext);
 static inline NMV2Texture *nm_v2_maybe_refresh_ycbcr_texture(__unsafe_unretained NMV2Texture *t,
                                                              __unsafe_unretained NMV2CommandBuffer *curCb) {
     if (!t) return nil;
@@ -20925,8 +20929,13 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
 }
 - (void)_acquireCommandBufferSlot {
     const NSUInteger limit = _maxCommandBufferCount ? _maxCommandBufferCount : 64u;
-    // Never block the queue's own submit executor (prevents self-deadlock if internal code
-    // allocates a CB while draining submits).
+    // Bounded internal re-entrancy exception: never wait when called on this queue's own
+    // submit executor (`_isOnSubmitQueue` or `tNMV2ActiveSubmitQueue == self`). That thread is
+    // the sole thread that drains and retires older CBs on this queue, so blocking it here
+    // would self-deadlock if internal helper code allocates a transient CB while draining submits.
+    // `_activeCommandBufferCount` is still incremented symmetrically (and decremented on
+    // completion/dealloc), so external caller threads remain strictly capped at `limit` until
+    // total active CBs drop below `maxCommandBufferCount`.
     const BOOL bypassWait = ([self _isOnSubmitQueue] ||
                              tNMV2ActiveSubmitQueue == (__bridge const void *)self);
     [_cbSlotCond lock];
@@ -27820,6 +27829,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                     }
                 }
             }
+            nm_v2_pin_ycbcr_backings_for_use_resource(_cmdBuf, t, isWrite, @"compute replay useResource YCbCr backing failed");
         }
     }
     for (NMV2Heap *h in _declaredHeaps) {
@@ -27953,6 +27963,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                 }
             }
         }
+        nm_v2_pin_ycbcr_backings_for_use_resource(_cmdBuf, t, isWrite, @"compute useResource YCbCr backing failed");
     }
 }
 - (void)useResources:(const id<MTLResource> __nonnull [__nonnull])resources
@@ -29132,6 +29143,14 @@ static bool nm_v2_ycbcr_content_hash(IOSurfaceRef surface, uint64_t *outHash) {
     return true;
 }
 
+#if defined(NM_V2_HOST_TEST)
+static std::atomic<uint32_t> gNmV2HostTestYCbCrAllocFailCount{0u};
+
+extern "C" void nm_v2_host_test_set_ycbcr_alloc_fail_count(uint32_t count) {
+    gNmV2HostTestYCbCrAllocFailCount.store(count, std::memory_order_release);
+}
+#endif
+
 static bool nm_v2_alloc_ycbcr_backing_pair(id<MTLDevice> device,
                                            unsigned bits,
                                            bool srgb,
@@ -29140,6 +29159,15 @@ static bool nm_v2_alloc_ycbcr_backing_pair(id<MTLDevice> device,
                                            NMV2Texture * __strong *outRaw,
                                            NMV2Texture * __strong *outRet) {
     if (!device || !outRaw || !outRet || width == 0u || height == 0u) return false;
+#if defined(NM_V2_HOST_TEST)
+    uint32_t remFail = gNmV2HostTestYCbCrAllocFailCount.load(std::memory_order_acquire);
+    while (remFail > 0u) {
+        if (gNmV2HostTestYCbCrAllocFailCount.compare_exchange_weak(
+                remFail, remFail - 1u, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return false;
+        }
+    }
+#endif
     const MTLPixelFormat rawFmt = (bits == 8u) ? MTLPixelFormatRGBA8Unorm : MTLPixelFormatRGB10A2Unorm;
     MTLTextureDescriptor *tdOut = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:rawFmt
                                                                                      width:width
@@ -29338,6 +29366,7 @@ static NMV2Texture *nm_v2_refresh_converted_ycbcr_box(NMV2YCbCrConvBox *conv,
     }
 
     uint8_t targetSlot = curSlot;
+    bool busyAllocFailed = false;
     const bool curSlotBusy = !conv->_slots[curSlot].readers.empty() || conv->_slots[curSlot].argEncoded;
     if (canSwapBacking && curSlotBusy) {
         const uint8_t otherSlot = curSlot ^ 1u;
@@ -29369,10 +29398,13 @@ static NMV2Texture *nm_v2_refresh_converted_ycbcr_box(NMV2YCbCrConvBox *conv,
             bool reusedFromRing = false;
             if (conv->_slots[1].argEncoded && conv->_slots[1].strongRawTex &&
                 conv->_retiredArgSlots.size() >= kMaxRetiredArgSlots) {
-                NMV2YCbCrBackingSlot oldest = std::move(conv->_retiredArgSlots.front());
-                conv->_retiredArgSlots.erase(conv->_retiredArgSlots.begin());
-                pruneReaderVec(oldest.readers, nullptr);
-                if (oldest.readers.empty() && oldest.strongRawTex) {
+                // Only recycle an aged ring entry once ALL live CB readers (including those pinned
+                // by `useResource:`) have completed — never overwrite an in-use Argument Buffer backing.
+                pruneReaderVec(conv->_retiredArgSlots.front().readers, nullptr);
+                if (conv->_retiredArgSlots.front().readers.empty() &&
+                    conv->_retiredArgSlots.front().strongRawTex) {
+                    NMV2YCbCrBackingSlot oldest = std::move(conv->_retiredArgSlots.front());
+                    conv->_retiredArgSlots.erase(conv->_retiredArgSlots.begin());
                     freshRaw = oldest.strongRawTex;
                     freshRet = oldest.strongRetTex;
                     reusedFromRing = true;
@@ -29385,7 +29417,22 @@ static NMV2Texture *nm_v2_refresh_converted_ycbcr_box(NMV2YCbCrConvBox *conv,
             if (freshRaw) {
                 if (conv->_slots[1].argEncoded && conv->_slots[1].strongRawTex) {
                     if (conv->_retiredArgSlots.size() >= kMaxRetiredArgSlots) {
-                        conv->_retiredArgSlots.erase(conv->_retiredArgSlots.begin());
+                        auto evictIt = conv->_retiredArgSlots.end();
+                        for (auto it = conv->_retiredArgSlots.begin(); it != conv->_retiredArgSlots.end(); ++it) {
+                            pruneReaderVec(it->readers, nullptr);
+                            if (it->readers.empty()) {
+                                evictIt = it;
+                                break;
+                            }
+                        }
+                        if (evictIt != conv->_retiredArgSlots.end()) {
+                            conv->_retiredArgSlots.erase(evictIt);
+                        } else {
+                            // All ring entries still have active `useResource:` CB readers; evicting
+                            // from the ring is still safe because those CBs hold strong ObjC refs in
+                            // `_retainedObjects` and Rust batch leases until their GPU fence retires.
+                            conv->_retiredArgSlots.erase(conv->_retiredArgSlots.begin());
+                        }
                     }
                     conv->_retiredArgSlots.push_back(std::move(conv->_slots[1]));
                 }
@@ -29397,11 +29444,17 @@ static NMV2Texture *nm_v2_refresh_converted_ycbcr_box(NMV2YCbCrConvBox *conv,
                     gNmV2YCbCrStatAltAlloc.fetch_add(1ULL, std::memory_order_relaxed);
                 }
                 targetSlot = 1u;
+            } else {
+                // Wave E-3 hardening (Point 1): allocation failed while `curSlot` still has active
+                // uncommitted/in-flight/argEncoded readers. Never fall back to overwriting `curSlot`
+                // in place and never advance `_seed`/`_sum`/`_sumValid`/`_lastCheckedCb`, so active
+                // readers keep intact pixels and the next call retries refresh once resources free.
+                busyAllocFailed = true;
             }
         }
     }
 
-    NMV2Texture *targetRaw = slotRawTex(targetSlot);
+    NMV2Texture *targetRaw = busyAllocFailed ? nil : slotRawTex(targetSlot);
     if (targetRaw &&
         nm_v2_gpu_convert_ycbcr_planes(dev, yTex, uvTex, targetRaw, conv->_bits, conv->_params,
                                        curCb, (targetSlot == curSlot) && !drainedSameQueue)) {
@@ -29439,6 +29492,129 @@ static NMV2Texture *nm_v2_refresh_converted_ycbcr_box(NMV2YCbCrConvBox *conv,
     recordReader(curSlot);
     return pickBacking(curSlot);
 }
+
+// Wave E-3 hardening (Point 2): When a Render or Compute encoder declares `useResource:` on a
+// converted YCbCr texture (the outer Slot 0 `NMV2Texture` passed by apps using Argument Buffers),
+// lease, strongly retain on `cb`, and register `cb` as an active reader on BOTH active slots and
+// every live `_retiredArgSlots` backing. This keeps any `gpuResourceID` previously written into an
+// `MTLArgumentEncoder` buffer resident, unrecycled, and strongly alive for the full lifetime of `cb`
+// even across >4 subsequent YCbCr refreshes.
+static void nm_v2_pin_ycbcr_backings_for_use_resource(NMV2CommandBuffer *cb,
+                                                      NMV2Texture *t,
+                                                      uint32_t isWrite,
+                                                      NSString *errContext) {
+    if (!cb || !cb->_batch || !t) return;
+    NMV2YCbCrConvBox *conv = t->_ycbcrConv ?: (t->_parentTexture ? t->_parentTexture->_ycbcrConv : nil);
+    if (!conv) return;
+
+    std::vector<NMV2Texture *> toPin;
+    toPin.reserve(8u);
+    auto appendUniqueTex = [&](NMV2Texture *tex) {
+        if (!tex || tex == t || tex->_res.token_id == 0) return;
+        for (NMV2Texture *existing : toPin) {
+            if (existing == tex) return;
+        }
+        toPin.push_back(tex);
+    };
+    auto appendCbReader = [&](std::vector<NMV2YCbCrWeakCbRef> &readers) {
+        const uint64_t seq = cb->_cbSeqId;
+        for (const NMV2YCbCrWeakCbRef &ref : readers) {
+            if (ref.seqId == seq) return;
+        }
+        readers.push_back(NMV2YCbCrWeakCbRef{cb, seq});
+    };
+
+    {
+        std::lock_guard<std::mutex> lock(conv->_lock);
+        // Pin Slot 0 (prevent refresh from overwriting Slot 0 while `cb` is uncommitted/in-flight).
+        appendCbReader(conv->_slots[0].readers);
+        if (NMV2Texture *s0Ret = conv->_slots[0].weakRetTex) appendUniqueTex(s0Ret);
+        if (NMV2Texture *s0Raw = conv->_slots[0].weakRawTex) appendUniqueTex(s0Raw);
+
+        // Pin Slot 1 if allocated.
+        if (conv->_slots[1].strongRetTex || conv->_slots[1].strongRawTex) {
+            appendCbReader(conv->_slots[1].readers);
+            appendUniqueTex(conv->_slots[1].strongRetTex);
+            appendUniqueTex(conv->_slots[1].strongRawTex);
+        }
+
+        // Pin every retired MTLArgumentEncoder backing currently in the FIFO ring.
+        for (NMV2YCbCrBackingSlot &retired : conv->_retiredArgSlots) {
+            if (!retired.strongRetTex && !retired.strongRawTex) continue;
+            appendCbReader(retired.readers);
+            appendUniqueTex(retired.strongRetTex);
+            appendUniqueTex(retired.strongRawTex);
+        }
+    }
+
+    for (NMV2Texture *backing : toPin) {
+        const int32_t brc = nm_v2_batch_use_resource(
+            cb->_batch, backing->_res.token_id, backing->_res.token_generation,
+            backing->_res.token_kind, backing->_res.token_flags, isWrite);
+        if (brc != NM_V2_OK) {
+            NMV2_LOCK(cb) {
+                if (!cb->_error) cb->_error = nm_make_error(brc, errContext ?: @"useResource YCbCr backing failed");
+            }
+            return;
+        }
+        nm_v2_cb_retain_fast(cb, backing);
+    }
+}
+
+#if defined(NM_V2_HOST_TEST)
+extern "C" BOOL nm_v2_host_test_ycbcr_diag_state(id<MTLTexture> tex,
+                                                 uint32_t *outSeed,
+                                                 uint64_t *outSum,
+                                                 BOOL *outSumValid,
+                                                 uint64_t *outLastCheckedCb,
+                                                 uint8_t *outActiveSlot) {
+    NMV2Texture *nt = nm_v2_as_texture(tex);
+    if (!nt) return NO;
+    NMV2YCbCrConvBox *conv = nt->_ycbcrConv ?: (nt->_parentTexture ? nt->_parentTexture->_ycbcrConv : nil);
+    if (!conv) return NO;
+    std::lock_guard<std::mutex> lock(conv->_lock);
+    if (outSeed) *outSeed = conv->_seed;
+    if (outSum) *outSum = conv->_sum;
+    if (outSumValid) *outSumValid = conv->_sumValid ? YES : NO;
+    if (outLastCheckedCb) *outLastCheckedCb = conv->_lastCheckedCb;
+    if (outActiveSlot) *outActiveSlot = conv->_activeSlot;
+    return YES;
+}
+
+extern "C" BOOL nm_v2_host_test_cb_retains_tex_rid(id<MTLCommandBuffer> cb, uint64_t rid) {
+    if (!cb || rid == 0ULL || ![(id)cb isKindOfClass:[NMV2CommandBuffer class]]) return NO;
+    NMV2CommandBuffer *ncb = (NMV2CommandBuffer *)cb;
+    for (id obj in ncb->_retainedObjects) {
+        NMV2Texture *nt = nm_v2_as_texture(obj);
+        if (nt && nt.gpuResourceID._impl == rid) return YES;
+    }
+    return NO;
+}
+
+extern "C" NSUInteger nm_v2_host_test_queue_active_cb_count(id<MTLCommandQueue> queue) {
+    if (!queue || ![(id)queue isKindOfClass:[NMV2CommandQueue class]]) return 0u;
+    NMV2CommandQueue *q = (NMV2CommandQueue *)queue;
+    [q->_cbSlotCond lock];
+    const NSUInteger cnt = q->_activeCommandBufferCount;
+    [q->_cbSlotCond unlock];
+    return cnt;
+}
+
+extern "C" void nm_v2_host_test_queue_run_on_submit_queue(id<MTLCommandQueue> queue, void (^block)(void)) {
+    if (!queue || !block || ![(id)queue isKindOfClass:[NMV2CommandQueue class]]) return;
+    NMV2CommandQueue *q = (NMV2CommandQueue *)queue;
+    if (!q->_submitQueue) {
+        block();
+        return;
+    }
+    dispatch_sync(q->_submitQueue, ^{
+        const void *prev = tNMV2ActiveSubmitQueue;
+        tNMV2ActiveSubmitQueue = (__bridge const void *)q;
+        block();
+        tNMV2ActiveSubmitQueue = prev;
+    });
+}
+#endif
 
 static id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device, MTLTextureDescriptor *desc,
                                                     IOSurfaceRef surface, NSUInteger plane) {
@@ -31930,7 +32106,7 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
         if (t->_res.token_id != 0) {
             const BOOL memoSafe = !(t->_isBufferShadow || t->_iosurfaceShadowRoot ||
                                     t->_plane1ShadowRoot || t->_iosurfaceRoot || t->_iosurface ||
-                                    t->_parentBuffer || t->_parentTexture);
+                                    t->_parentBuffer || t->_parentTexture || t->_ycbcrConv);
             if (memoSafe && __builtin_expect(
                     _useMemo[memoIdx].ptr == rPtr &&
                     _useMemo[memoIdx].tokenId == t->_res.token_id &&
@@ -31966,6 +32142,7 @@ static inline BOOL nm_v2_a830_compositor_uses_all_buffer_slots(void) {
                 }
             }
             nm_v2_cb_retain_fast(_cmdBuf, t);
+            nm_v2_pin_ycbcr_backings_for_use_resource(_cmdBuf, t, isWrite, @"render useResource YCbCr backing failed");
             if (memoSafe) {
                 const BOOL sameKey = (_useMemo[memoIdx].ptr == rPtr &&
                                       _useMemo[memoIdx].tokenId == t->_res.token_id &&

@@ -203,6 +203,9 @@ def main() -> int:
             ]
         )
         run([str(bin_path)])
+        mock_dev = os.environ.get("NM_V2_MOCK_DEVICE", "default(a740)")
+        air_mode = "AIR/Mesa ENABLED" if with_air else "AIR/Mesa SKIPPED (-DNM_V2_NO_AIR_COMPILER=1)"
+        print(f"SUMMARY: nmv2_objc_runtime_test PASS [mock_device={mock_dev}, {air_mode}]")
     return 0
 
 

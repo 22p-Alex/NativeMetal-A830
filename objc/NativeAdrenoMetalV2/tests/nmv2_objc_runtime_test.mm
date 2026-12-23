@@ -5121,6 +5121,16 @@ static void test_r16_device_status_poll_restart_and_fault(id<MTLDevice> dev) {
 extern "C" uint64_t nm_v2_diag_ycbcr_alt_alloc_count(void);
 extern "C" size_t nm_v2_diag_ycbcr_retired_ring_size(id<MTLTexture> tex);
 extern "C" uint64_t nm_v2_diag_ycbcr_active_gpu_rid(id<MTLTexture> tex);
+extern "C" void nm_v2_host_test_set_ycbcr_alloc_fail_count(uint32_t count);
+extern "C" BOOL nm_v2_host_test_ycbcr_diag_state(id<MTLTexture> tex,
+                                                 uint32_t *outSeed,
+                                                 uint64_t *outSum,
+                                                 BOOL *outSumValid,
+                                                 uint64_t *outLastCheckedCb,
+                                                 uint8_t *outActiveSlot);
+extern "C" BOOL nm_v2_host_test_cb_retains_tex_rid(id<MTLCommandBuffer> cb, uint64_t rid);
+extern "C" NSUInteger nm_v2_host_test_queue_active_cb_count(id<MTLCommandQueue> queue);
+extern "C" void nm_v2_host_test_queue_run_on_submit_queue(id<MTLCommandQueue> queue, void (^block)(void));
 
 static void test_wave_e1_command_queue_max_cb_backpressure(id<MTLDevice> dev) {
     id<MTLCommandQueue> q = [dev newCommandQueueWithMaxCommandBufferCount:1];
@@ -5248,6 +5258,54 @@ static void test_wave_e1_command_queue_max_cb_backpressure(id<MTLDevice> dev) {
         [cbAfterEv commit];
         [cbAfterEv waitUntilCompleted];
         assert(cbAfterEv.status == MTLCommandBufferStatusCompleted);
+    }
+
+    // Subtest I (Wave E-3 Point 3 — bounded submit-executor re-entrancy contract):
+    // When the queue is saturated at maxCommandBufferCount, calling `commandBuffer` on the
+    // queue's own submit executor must NOT self-deadlock, must symmetrically increment and
+    // decrement `_activeCommandBufferCount`, and must keep external threads blocked until
+    // total active CBs drop strictly below `limit`.
+    {
+        id<MTLCommandQueue> qSat = [dev newCommandQueueWithMaxCommandBufferCount:2];
+        assert(qSat != nil);
+        id<MTLCommandBuffer> cbA = [qSat commandBuffer];
+        id<MTLCommandBuffer> cbB = [qSat commandBuffer];
+        assert(cbA != nil && cbB != nil);
+        assert(nm_v2_host_test_queue_active_cb_count(qSat) == 2u);
+
+        __block NSUInteger countDuringReentrant = 0u;
+        nm_v2_host_test_queue_run_on_submit_queue(qSat, ^{
+            @autoreleasepool {
+                id<MTLCommandBuffer> cbInternal = [qSat commandBuffer];
+                assert(cbInternal != nil);
+                countDuringReentrant = nm_v2_host_test_queue_active_cb_count(qSat);
+                cbInternal = nil;
+            }
+        });
+        assert(countDuringReentrant == 3u);
+        assert(nm_v2_host_test_queue_active_cb_count(qSat) == 2u);
+
+        // External thread still blocks while saturated at 2.
+        dispatch_semaphore_t started = dispatch_semaphore_create(0);
+        dispatch_semaphore_t acquired = dispatch_semaphore_create(0);
+        __block id<MTLCommandBuffer> cbExt = nil;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            dispatch_semaphore_signal(started);
+            cbExt = [qSat commandBuffer];
+            dispatch_semaphore_signal(acquired);
+        });
+        assert(dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 2LL * NSEC_PER_SEC)) == 0);
+        assert(dispatch_semaphore_wait(acquired, dispatch_time(DISPATCH_TIME_NOW, 40LL * NSEC_PER_MSEC)) != 0);
+
+        [cbA commit];
+        [cbA waitUntilCompleted];
+        assert(dispatch_semaphore_wait(acquired, dispatch_time(DISPATCH_TIME_NOW, 2LL * NSEC_PER_SEC)) == 0);
+        assert(cbExt != nil);
+        [cbB commit];
+        [cbB waitUntilCompleted];
+        [cbExt commit];
+        [cbExt waitUntilCompleted];
+        assert(nm_v2_host_test_queue_active_cb_count(qSat) == 0u);
     }
     printf("PASS: test_wave_e1_command_queue_max_cb_backpressure\n");
 }
@@ -5534,6 +5592,158 @@ static void test_wave_e1_ycbcr_lazy_double_buffer_isolation(id<MTLDevice> dev) {
         assert(nm_v2_diag_ycbcr_retired_ring_size(argYcbcrTex) == 4u);
         assert(nm_v2_diag_ycbcr_alt_alloc_count() == altAtSteadyState);
         CFRelease(surfArg);
+    }
+
+    // Subtest G (Wave E-3 Point 1 — allocation failure while curSlot is busy):
+    // When `curSlot` has live uncommitted readers and backing allocation fails, refresh MUST NOT
+    // overwrite `curSlot` in place and MUST NOT advance `_seed`/`_sum`/`_sumValid`/`_lastCheckedCb`,
+    // so once allocation succeeds (or readers drain) the very next bind refreshes cleanly without
+    // requiring another IOSurface mutation.
+    {
+        IOSurfaceRef surfFail = nmv2_test_create_nv12_surface(64, 64);
+        assert(surfFail != nullptr);
+        nmv2_test_fill_nv12(surfFail, 0x31, 0x80);
+        id<MTLTexture> failTex = [dev newTextureWithDescriptor:td iosurface:surfFail plane:0];
+        assert(failTex != nil);
+
+        id<MTLCommandBuffer> cbBusy = [q1 commandBuffer];
+        bindInRenderPass(cbBusy, failTex);
+        const uint64_t ridBefore = nm_v2_diag_ycbcr_active_gpu_rid(failTex);
+        uint32_t seed0 = 0u;
+        uint64_t sum0 = 0ULL;
+        BOOL sumValid0 = NO;
+        uint64_t lastCb0 = 0ULL;
+        uint8_t slot0 = 99u;
+        assert(nm_v2_host_test_ycbcr_diag_state(failTex, &seed0, &sum0, &sumValid0, &lastCb0, &slot0));
+        assert(slot0 == 0u);
+
+        // Mutate IOSurface pixels & seed, then force both Slot-1 lazy alloc and fallback alloc to fail.
+        nmv2_test_fill_nv12(surfFail, 0x99, 0x80);
+        nm_v2_host_test_set_ycbcr_alloc_fail_count(4u);
+
+        id<MTLCommandBuffer> cbFail = [q2 commandBuffer];
+        bindInRenderPass(cbFail, failTex);
+        const uint64_t ridDuringFail = nm_v2_diag_ycbcr_active_gpu_rid(failTex);
+        uint32_t seedFail = 0u;
+        uint64_t sumFail = 0ULL;
+        BOOL sumValidFail = NO;
+        uint64_t lastCbFail = 0ULL;
+        uint8_t slotFail = 99u;
+        assert(nm_v2_host_test_ycbcr_diag_state(failTex, &seedFail, &sumFail, &sumValidFail, &lastCbFail, &slotFail));
+        assert(ridDuringFail == ridBefore);
+        assert(slotFail == 0u);
+        assert(seedFail == seed0);
+        assert(sumFail == sum0);
+        assert(sumValidFail == sumValid0);
+        assert(lastCbFail == lastCb0);
+
+        nm_v2_host_test_set_ycbcr_alloc_fail_count(0u);
+        [cbBusy commit];
+        [cbFail commit];
+        [cbBusy waitUntilCompleted];
+        [cbFail waitUntilCompleted];
+        assert(cbBusy.status == MTLCommandBufferStatusCompleted && cbBusy.error == nil);
+        assert(cbFail.status == MTLCommandBufferStatusCompleted && cbFail.error == nil);
+
+        // Next bind WITHOUT touching surfFail again MUST detect the still-dirty seed/sum and refresh!
+        id<MTLCommandBuffer> cbRecover = [q1 commandBuffer];
+        bindInRenderPass(cbRecover, failTex);
+        uint32_t seedAfter = 0u;
+        uint64_t sumAfter = 0ULL;
+        BOOL sumValidAfter = NO;
+        uint64_t lastCbAfter = 0ULL;
+        uint8_t slotAfter = 99u;
+        assert(nm_v2_host_test_ycbcr_diag_state(failTex, &seedAfter, &sumAfter, &sumValidAfter, &lastCbAfter, &slotAfter));
+        assert(seedAfter != seed0 || (sumValidAfter && sumAfter != sum0));
+        [cbRecover commit];
+        [cbRecover waitUntilCompleted];
+        assert(cbRecover.status == MTLCommandBufferStatusCompleted && cbRecover.error == nil);
+        CFRelease(surfFail);
+    }
+
+    // Subtest H (Wave E-3 Point 2 — useResource: pins active & retired YCbCr backings across >4 refreshes):
+    // 1) Render `useResource:` on outer YCbCr texture pins active Slot 1 backing so 8 subsequent
+    //    ArgumentEncoder refreshes NEVER recycle/overwrite it and `cbRenderPin` still retains it
+    //    even after eviction from the 4-entry `_retiredArgSlots` ring.
+    // 2) Compute `useResource:` pins entries already sitting in `_retiredArgSlots`.
+    // 3) Render `_useMemo` does NOT short-circuit converted YCbCr textures on repeated `useResource:`
+    //    calls within the same encoder after a refresh.
+    {
+        IOSurfaceRef surfPin = nmv2_test_create_nv12_surface(64, 64);
+        assert(surfPin != nullptr);
+        nmv2_test_fill_nv12(surfPin, 0xB1, 0x80);
+        id<MTLTexture> pinTex = [dev newTextureWithDescriptor:td iosurface:surfPin plane:0];
+        assert(pinTex != nil);
+
+        auto encodePinRid = [&]() -> uint64_t {
+            [argEnc setArgumentBuffer:argBuf offset:0];
+            [argEnc setTexture:pinTex atIndex:0];
+            return *(const uint64_t *)[argBuf contents];
+        };
+
+        const uint64_t rid0 = encodePinRid();
+        assert(rid0 != 0ULL);
+        nmv2_test_fill_nv12(surfPin, 0xB2, 0x80);
+        const uint64_t rid1 = encodePinRid();
+        assert(rid1 != 0ULL && rid1 != rid0);
+
+        // Pin via Render `useResource:` while `rid1` is active Slot 1.
+        id<MTLCommandBuffer> cbRenderPin = [q1 commandBuffer];
+        MTLRenderPassDescriptor *rpPin = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpPin.colorAttachments[0].texture = rtTex;
+        rpPin.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpPin.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> rePin = [cbRenderPin renderCommandEncoderWithDescriptor:rpPin];
+        [rePin useResource:pinTex usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+        [rePin endEncoding];
+        assert(nm_v2_host_test_cb_retains_tex_rid(cbRenderPin, rid1));
+
+        // Frame 3 retires `rid1` into `_retiredArgSlots` and creates `rid2`; Frame 4 retires `rid2`.
+        nmv2_test_fill_nv12(surfPin, 0xB3, 0x80);
+        const uint64_t rid2 = encodePinRid();
+        assert(rid2 != 0ULL && rid2 != rid0 && rid2 != rid1);
+        nmv2_test_fill_nv12(surfPin, 0xB4, 0x80);
+        const uint64_t rid3 = encodePinRid();
+        assert(rid3 != 0ULL && rid3 != rid0 && rid3 != rid1 && rid3 != rid2);
+
+        // Pin via Compute `useResource:` while `rid2` is ALREADY in `_retiredArgSlots`!
+        id<MTLCommandBuffer> cbComputePin = [q2 commandBuffer];
+        id<MTLComputeCommandEncoder> cePin = [cbComputePin computeCommandEncoder];
+        [cePin useResource:pinTex usage:MTLResourceUsageRead];
+        [cePin endEncoding];
+        assert(nm_v2_host_test_cb_retains_tex_rid(cbComputePin, rid2));
+        assert(nm_v2_host_test_cb_retains_tex_rid(cbComputePin, rid3));
+
+        // Push 8 consecutive refreshes (2x `kMaxRetiredArgSlots`): NEITHER `rid1` NOR `rid2` may be recycled!
+        for (uint8_t step = 0; step < 8; ++step) {
+            nmv2_test_fill_nv12(surfPin, (uint8_t)(0xB5u + step), 0x80);
+            const uint64_t ridN = encodePinRid();
+            assert(ridN != 0ULL && ridN != rid0 && ridN != rid1 && ridN != rid2);
+        }
+        assert(nm_v2_host_test_cb_retains_tex_rid(cbRenderPin, rid1));
+        assert(nm_v2_host_test_cb_retains_tex_rid(cbComputePin, rid2));
+
+        // Verify Render `_useMemo` does NOT skip a second `useResource:` after a refresh in the same encoder.
+        id<MTLCommandBuffer> cbMemo = [q1 commandBuffer];
+        id<MTLRenderCommandEncoder> reMemo = [cbMemo renderCommandEncoderWithDescriptor:rpPin];
+        [reMemo useResource:pinTex usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+        nmv2_test_fill_nv12(surfPin, 0xE1, 0x80);
+        const uint64_t ridAfterRefresh = encodePinRid();
+        assert(ridAfterRefresh != 0ULL && ridAfterRefresh != rid0);
+        [reMemo useResource:pinTex usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+        [reMemo endEncoding];
+        assert(nm_v2_host_test_cb_retains_tex_rid(cbMemo, ridAfterRefresh));
+
+        [cbRenderPin commit];
+        [cbComputePin commit];
+        [cbMemo commit];
+        [cbRenderPin waitUntilCompleted];
+        [cbComputePin waitUntilCompleted];
+        [cbMemo waitUntilCompleted];
+        assert(cbRenderPin.status == MTLCommandBufferStatusCompleted && cbRenderPin.error == nil);
+        assert(cbComputePin.status == MTLCommandBufferStatusCompleted && cbComputePin.error == nil);
+        assert(cbMemo.status == MTLCommandBufferStatusCompleted && cbMemo.error == nil);
+        CFRelease(surfPin);
     }
 
     CFRelease(surf);

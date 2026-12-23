@@ -1281,8 +1281,13 @@ impl NmV2Device {
                             g2.retire_completed_fences_up_to(prev.value, prev);
                             g2.last_completed_fence = g2.last_completed_fence.max(prev.value);
                             g2.backend.clear_slot_fence_if_reached(prev);
-                            self.retired_fence
-                                .store(g2.last_completed_fence, Ordering::Release);
+                            if g2.backend.poll_status().is_ok() {
+                                self.retired_fence
+                                    .store(g2.last_completed_fence, Ordering::Release);
+                            } else {
+                                g2.sync_registry_generation();
+                                self.retired_fence.store(0, Ordering::Release);
+                            }
                             continue;
                         }
                         Err(rc) => {
@@ -8930,6 +8935,20 @@ fn batch_commit_impl(
             Err(rc) => return rc,
         };
         let locked = r3_us(trace);
+        // Wave E-3 hardening (Point 4): Phase 2 (and any unlocked `single_slot` wait) ran
+        // outside `d.inner.lock()`. If a GPU fault/reset bumped `address_space_generation`
+        // in the meantime, every GPU VA baked into `prepared` / `borrowed_pm4` belongs to
+        // the old address space — reject cleanly before cache maintenance or kernel submit.
+        g.sync_registry_generation();
+        let cur_as_gen = g.backend.address_space_generation();
+        if cur_as_gen != as_gen {
+            g.last_error = format!(
+                "address space generation changed across unlocked Phase 2/single_slot wait ({} -> {})",
+                as_gen, cur_as_gen
+            );
+            lrz_commit_pin.disarm_locked(&mut g);
+            return NM_V2_ERR_FAULT;
+        }
         d.drain_pending_destroys(&mut g);
         d.drain_pending_cpu_writes(&mut g);
 
@@ -17610,6 +17629,141 @@ mod tests {
 
         assert_eq!(
             nm_v2_resource_destroy(dev, buf.token_id, buf.token_generation, buf.token_kind, buf.token_flags),
+            NM_V2_OK
+        );
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn wave_e3_single_slot_wait_rejects_stale_as_generation_and_recovers() {
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        assert!(!dev.is_null());
+        let as_gen_initial = unsafe {
+            let d = &*dev;
+            let mut g = d.inner.lock().unwrap();
+            g.backend.set_single_slot(true);
+            d.single_slot_active.store(true, Ordering::Release);
+            g.backend.address_space_generation()
+        };
+
+        let mut buf1 = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::Buffer as u16,
+                4096,
+                4096,
+                0,
+                4096,
+                1,
+                4096,
+                0,
+                &mut buf1,
+            ),
+            NM_V2_OK
+        );
+
+        let make_batch = |d_ptr: *mut NmV2Device, res: &NmV2ResourceInfo| -> *mut NmV2CommandBatch {
+            let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+            assert_eq!(nm_v2_batch_create(d_ptr, &mut batch), NM_V2_OK);
+            assert_eq!(
+                nm_v2_batch_use_resource(
+                    batch,
+                    res.token_id,
+                    res.token_generation,
+                    res.token_kind,
+                    res.token_flags,
+                    1,
+                ),
+                NM_V2_OK
+            );
+            assert_eq!(nm_v2_batch_fence_sync(batch, 1), NM_V2_OK);
+            batch
+        };
+
+        // 1. First submit succeeds and populates `slot_fence = Some(1)`.
+        let b1 = make_batch(dev, &buf1);
+        let mut f1 = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, b1, &mut f1), NM_V2_OK);
+        assert_eq!(f1, 1);
+        nm_v2_batch_destroy(b1);
+
+        let submits_after_b1 = unsafe { (&*dev).inner.lock().unwrap().backend.transport().submitted_ib_count };
+        assert!(submits_after_b1 >= 1);
+
+        // 2. While batch 2 waits unlocked in `single_slot`, inject a GPU fault on the mock
+        //    transport so `poll_status()` bumps `address_space_generation` before Phase 3 resumes.
+        let dev_addr = dev as usize;
+        unsafe {
+            *(&*dev).slot_wait_hook.lock().unwrap() = Some(Arc::new(move |_fence, _timeout| {
+                let d = &*(dev_addr as *const NmV2Device);
+                let mut g = d.inner.lock().unwrap();
+                g.backend.transport_mut().faults += 1;
+                Ok(())
+            }));
+        }
+
+        let b2 = make_batch(dev, &buf1);
+        let mut f2 = 777u64;
+        let rc2 = nm_v2_batch_commit(dev, b2, &mut f2);
+        nm_v2_batch_destroy(b2);
+        assert_eq!(
+            rc2, NM_V2_ERR_FAULT,
+            "stale Phase-2 batch must be rejected with NM_V2_ERR_FAULT after as_generation bump"
+        );
+        unsafe {
+            *(&*dev).slot_wait_hook.lock().unwrap() = None;
+            let g = (&*dev).inner.lock().unwrap();
+            assert_eq!(
+                g.backend.address_space_generation(),
+                as_gen_initial + 1,
+                "GPU fault during unlocked single_slot wait must advance address_space_generation"
+            );
+            assert_eq!(
+                g.backend.transport().submitted_ib_count,
+                submits_after_b1,
+                "rejected stale batch must not submit any IB to the new address space"
+            );
+            assert!(
+                g.last_error.contains("address space generation changed"),
+                "unexpected last_error: {}",
+                g.last_error
+            );
+        }
+
+        // 3. Recovery: a newly allocated resource in the new address-space generation submits cleanly.
+        let mut buf2 = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev,
+                ResourceKind::Buffer as u16,
+                4096,
+                4096,
+                0,
+                4096,
+                1,
+                4096,
+                0,
+                &mut buf2,
+            ),
+            NM_V2_OK
+        );
+        let b3 = make_batch(dev, &buf2);
+        let mut f3 = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, b3, &mut f3), NM_V2_OK);
+        assert!(f3 > f1);
+        nm_v2_batch_destroy(b3);
+        unsafe {
+            let g = (&*dev).inner.lock().unwrap();
+            assert!(
+                g.backend.transport().submitted_ib_count > submits_after_b1,
+                "fresh batch in new as_generation must submit normally"
+            );
+        }
+
+        assert_eq!(
+            nm_v2_resource_destroy(dev, buf2.token_id, buf2.token_generation, buf2.token_kind, buf2.token_flags),
             NM_V2_OK
         );
         nm_v2_device_destroy(dev);
