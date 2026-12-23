@@ -758,13 +758,20 @@ impl MockXnuTransport {
         }
     }
 
-    /// Host-mock device selection by name (`a840` = [`Self::iceland_a840`],
-    /// `a830`/`y900` = [`Self::y900_stock_a830`]); anything else = default.
+    /// Host-mock device selection by name or chip ID. Keep the KGSL ID intact
+    /// so both A830 dispatch paths can be tested with the stock Y900 ABI.
     #[must_use]
     pub fn for_mock_device(name: Option<&str>) -> Self {
         match name {
             Some("a840") | Some("0x44050a31") => Self::iceland_a840(),
-            Some("a830") | Some("y900") => Self::y900_stock_a830(),
+            Some("a830" | "y900" | "0x44050000") => Self::y900_stock_a830(),
+            Some("0x44050001") => Self {
+                device_info_override: Some(NativeAdrenoAbiDeviceInfo {
+                    chip_id: native_metal_schema::ADRENO830_CHIP_ID_KGSL,
+                    ..crate::chip::a830_device_info_stub()
+                }),
+                ..Self::y900_stock_a830()
+            },
             _ => Self::default(),
         }
     }
@@ -799,6 +806,22 @@ impl MockXnuTransport {
         self.status_page_box.fault_epoch = fault_epoch;
         self.status_page_box.suspends = suspends;
         self.status_page_box.seq = next_even;
+    }
+}
+
+#[test]
+fn mock_device_preserves_y900_chip_id_and_flags() {
+    use native_metal_schema::{ADRENO830_CHIP_ID, ADRENO830_CHIP_ID_KGSL};
+    for (name, id) in [
+        ("a830", ADRENO830_CHIP_ID),
+        ("y900", ADRENO830_CHIP_ID),
+        ("0x44050000", ADRENO830_CHIP_ID),
+        ("0x44050001", ADRENO830_CHIP_ID_KGSL),
+    ] {
+        let mock = MockXnuTransport::for_mock_device(Some(name));
+        assert!(mock.a830_direct());
+        assert_eq!(mock.params_flags, 5);
+        assert_eq!(mock.device_info_override.unwrap().chip_id, id);
     }
 }
 

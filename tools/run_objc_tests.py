@@ -3,7 +3,7 @@
 
 The test binary links:
   * `native-metal-v2-ffi` built with `--features host-mock` (Rust `MockXnuTransport`, NOP-IB submits),
-  * the pm4-a740 sources,
+  * the pm4-a740, pm4-a830 and pm4-a8xx sources,
   * NativeAdrenoMetalV2.mm compiled with `-DNM_V2_HOST_TEST=1 -DNM_V2_NO_AIR_COMPILER=1`,
   * objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm,
 against the host SDK's Metal.framework, so no Adreno hardware or kernel extension is needed.
@@ -16,6 +16,8 @@ run too. Those need the host's MTLCompiler service, so run them outside a sandbo
 Environment:
   CARGO              cargo executable (default: `cargo` on PATH)
   CARGO_TARGET_DIR   reuse a cargo target dir (default: a temporary one)
+  NM_V2_MOCK_DEVICE  a740 (default), a830/y900, a840, or the corresponding Gen8 chip ID.
+                     A830 uses host-mock + a830-direct for its offscreen colour layout policy.
 """
 from __future__ import annotations
 
@@ -86,6 +88,12 @@ def main() -> int:
         return 0
 
     repo_root = Path(__file__).resolve().parents[1]
+    mock_dev = os.environ.get("NM_V2_MOCK_DEVICE") or "a740"
+    a830 = mock_dev in ("a830", "y900", "0x44050000", "0x44050001")
+    if not a830 and mock_dev not in ("a740", "a840", "0x44050a31"):
+        raise SystemExit(f"Unknown NM_V2_MOCK_DEVICE={mock_dev!r}")
+    # host-mock always selects MockXnuTransport, even with a830-direct.
+    features = "host-mock,a830-direct" if a830 else "host-mock"
     sdk = subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True).strip()
 
     with tempfile.TemporaryDirectory() as td:
@@ -103,7 +111,7 @@ def main() -> int:
                 "-p",
                 "native-metal-v2-ffi",
                 "--features",
-                "host-mock",
+                features,
             ],
             env=env,
         )
@@ -203,9 +211,10 @@ def main() -> int:
             ]
         )
         run([str(bin_path)])
-        mock_dev = os.environ.get("NM_V2_MOCK_DEVICE", "default(a740)")
         air_mode = "AIR/Mesa ENABLED" if with_air else "AIR/Mesa SKIPPED (-DNM_V2_NO_AIR_COMPILER=1)"
-        print(f"SUMMARY: nmv2_objc_runtime_test PASS [mock_device={mock_dev}, {air_mode}]")
+        selected = os.environ.get("NMV2_OBJC_TEST_FILTER") or "all"
+        print(f"SUMMARY: nmv2_objc_runtime_test PASS [mock_device={mock_dev}, features={features}, "
+              f"filter={selected}, {air_mode}]")
     return 0
 
 
