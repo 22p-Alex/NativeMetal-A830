@@ -2707,6 +2707,11 @@ struct NMV2AirInFlightCompile {
     dispatch_source_t _ioSurfaceMemPressureSource;
     NSObject *_ioSurfaceTimerLock;
     NSMutableDictionary<NSString *, id> *_pipelineCache;
+    NSMutableDictionary<NSString *, NSNumber *> *_pipelineCacheUse;
+    uint64_t _pipelineCacheClock;
+    NSMutableDictionary<NSString *, id> *_airShaderMemCache;
+    NSMutableDictionary<NSString *, NSNumber *> *_airShaderMemCacheUse;
+    uint64_t _airShaderMemCacheClock;
     NSMutableDictionary<NSString *, id> *_stitchedLibCache;
     NMV2TransientBO *_wavePvtMemBOs[8];
     NMV2TransientBO *_fiberPvtMemBOs[8];
@@ -3287,7 +3292,48 @@ static inline uint64_t nm_v2_iosurface_evicting_headroom_bytes(void) {
 // Y900 3840x2560 FP16 scanout/layer IOSurface is 75.00 MiB (> 64 MiB default); raise to 96 MiB.
 static constexpr uint64_t kNMV2IoSurfaceIdleMaxSingleBytes = 96ULL * 1024ULL * 1024ULL;
 static inline NSUInteger nm_v2_pipeline_cache_max_entries(void) {
-    return nm_v2_is_window_server_proc() ? 256u : 128u;
+    return nm_v2_is_window_server_proc() ? 1024u : 512u;
+}
+static inline NSUInteger nm_v2_air_shader_mem_cache_max_entries(void) {
+    return nm_v2_is_window_server_proc() ? 512u : 256u;
+}
+[[maybe_unused]] static inline BOOL nm_v2_air_mem_cache_disabled(void) {
+    static const BOOL sDisabled = []() {
+        const char *e = getenv("NATIVE_METAL_DISABLE_AIR_MEM_CACHE");
+        return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
+    }();
+    return sDisabled;
+}
+// Evict the oldest entries from `dict`/`useMap` until `dict.count <= targetCount`.
+// Returns evicted values so the caller can release them after dropping locks.
+static NSMutableArray *nm_v2_lru_evict_to_count(NSMutableDictionary<NSString *, id> *dict,
+                                                NSMutableDictionary<NSString *, NSNumber *> *useMap,
+                                                NSUInteger targetCount) {
+    if (!dict || dict.count <= targetCount) return nil;
+    if (targetCount == 0u) {
+        NSMutableArray *dropped = [[NSMutableArray alloc] initWithArray:[dict allValues]];
+        [dict removeAllObjects];
+        [useMap removeAllObjects];
+        return dropped;
+    }
+    const NSUInteger evictCount = dict.count - targetCount;
+    NSArray<NSString *> *keys = [dict allKeys];
+    NSArray<NSString *> *sorted = [keys sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+        const uint64_t ua = useMap[a].unsignedLongLongValue;
+        const uint64_t ub = useMap[b].unsignedLongLongValue;
+        if (ua < ub) return NSOrderedAscending;
+        if (ua > ub) return NSOrderedDescending;
+        return [a compare:b];
+    }];
+    NSMutableArray *dropped = [[NSMutableArray alloc] initWithCapacity:evictCount];
+    for (NSUInteger i = 0u; i < evictCount && i < sorted.count; ++i) {
+        NSString *k = sorted[i];
+        id v = dict[k];
+        if (v) [dropped addObject:v];
+        [dict removeObjectForKey:k];
+        [useMap removeObjectForKey:k];
+    }
+    return dropped;
 }
 // Owned textures may pick the UBWC layout on A7XX (0 = host mock default A740) and on the A840. The layout
 // (NM_LAYOUT_UBWC_4, nm_a740_compute_ubwc4_layout) is Mesa's fdl6 one, the same for a6xx..a8xx; the A840's
@@ -3382,6 +3428,11 @@ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
                                                  DISPATCH_QUEUE_SERIAL);
     _ioSurfaceTimerLock = [[NSObject alloc] init];
     _pipelineCache = [[NSMutableDictionary alloc] init];
+    _pipelineCacheUse = [[NSMutableDictionary alloc] init];
+    _pipelineCacheClock = 0ULL;
+    _airShaderMemCache = [[NSMutableDictionary alloc] init];
+    _airShaderMemCacheUse = [[NSMutableDictionary alloc] init];
+    _airShaderMemCacheClock = 0ULL;
     _volatileResources = [NSHashTable weakObjectsHashTable];
     _lastMallocReliefNs.store(0ULL, std::memory_order_relaxed);
     _mallocReliefFirstRequestNs.store(0ULL, std::memory_order_relaxed);
@@ -3532,12 +3583,15 @@ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
         trimmedBytes += [self _purgeSmallBufferSlabsForFault:NO];
         trimmedBytes += [self _purgeOwnedBoPoolForFault:NO];
     }
-    __attribute__((objc_precise_lifetime)) NSMutableDictionary *dropPipelines = nil;
+    __attribute__((objc_precise_lifetime)) NSMutableArray *dropPipelines = nil;
+    __attribute__((objc_precise_lifetime)) NSMutableArray *dropAirShaders = nil;
     __attribute__((objc_precise_lifetime)) NSMutableDictionary *dropStitched = nil;
     NMV2_LOCK(self) {
         if (_pipelineCache.count > 64u) {
-            dropPipelines = _pipelineCache;
-            _pipelineCache = [[NSMutableDictionary alloc] init];
+            dropPipelines = nm_v2_lru_evict_to_count(_pipelineCache, _pipelineCacheUse, 64u);
+        }
+        if (_airShaderMemCache.count > 0u) {
+            dropAirShaders = nm_v2_lru_evict_to_count(_airShaderMemCache, _airShaderMemCacheUse, 0u);
         }
         if (_stitchedLibCache.count > 0u) {
             dropStitched = _stitchedLibCache;
@@ -3545,6 +3599,7 @@ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
         }
     }
     dropPipelines = nil;
+    dropAirShaders = nil;
     dropStitched = nil;
     if (boTrim && _dev) {
         uint64_t ibBytes = 0ULL;
@@ -5937,7 +5992,7 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
             return ms * 1000ULL * 1000ULL;
         }
     }
-    return 10000ULL * 1000ULL * 1000ULL;
+    return 120000ULL * 1000ULL * 1000ULL;
 }
 
 - (std::shared_ptr<NmAirCompiler>)_acquireAirCompiler {
@@ -8887,6 +8942,9 @@ nmv2_ios_root_unlocked:
     _ioSurfaceMaintQueue = nil;
     _ioSurfaceTimerLock = nil;
     _pipelineCache = nil;
+    _pipelineCacheUse = nil;
+    _airShaderMemCache = nil;
+    _airShaderMemCacheUse = nil;
     {
         NMV2UnfairGuard glGuard(&_glSurfaceLock);
         if (_glSurfaceConnect) {
@@ -16574,7 +16632,40 @@ static NSArray *nm_v2_effective_preloaded_libraries(NSArray *descriptorLibraries
     return [descriptorLibraries arrayByAddingObjectsFromArray:deps];
 }
 
+static void nm_v2_copy_compiled_shader_state(NMV2Function *dst, NMV2Function *src);
+
 #if NM_V2_HAS_AIR_COMPILER
+// Transfer ownership of `fn->_airCompiled` to `snap` strictly when `memCacheKey` is newly
+// inserted. Caller must hold `st->_lock` and must release `*outDropped` after dropping the lock.
+static BOOL nm_v2_air_mem_cache_try_insert_locked(NMV2DeviceState *st,
+                                                  NSString *memCacheKey,
+                                                  NMV2Function *fn,
+                                                  NMV2Function *snap,
+                                                  NSMutableArray *__strong *outDropped) {
+    id existing = st->_airShaderMemCache[memCacheKey];
+    if (!existing) {
+        const NSUInteger maxEntries = nm_v2_air_shader_mem_cache_max_entries();
+        if (st->_airShaderMemCache.count >= maxEntries && outDropped) {
+            const NSUInteger dropN = std::max<NSUInteger>(1u, maxEntries / 4u);
+            const NSUInteger target = (maxEntries > dropN) ? (maxEntries - dropN) : 0u;
+            *outDropped = nm_v2_lru_evict_to_count(
+                st->_airShaderMemCache, st->_airShaderMemCacheUse, target);
+        }
+        snap->_airCompiledOwner = nil;
+        fn->_airCompiledOwner = snap;
+        st->_airShaderMemCache[memCacheKey] = snap;
+        st->_airShaderMemCacheUse[memCacheKey] = @(++st->_airShaderMemCacheClock);
+        return YES;
+    }
+    // Losing concurrent insert: keep ownership exclusively on `fn` and detach `snap` so ARC
+    // releasing `snap` never frees `fn->_airCompiled` (nor double-frees on `fn` dealloc).
+    snap->_hasAirCompiled = NO;
+    snap->_airCompiledOwner = nil;
+    memset(&snap->_airCompiled, 0, sizeof(snap->_airCompiled));
+    st->_airShaderMemCacheUse[memCacheKey] = @(++st->_airShaderMemCacheClock);
+    return NO;
+}
+
 static uint32_t nm_v2_map_air_inline_addr(uint32_t a) {
     switch (a) {
         case 0:  return NM_A740_ADDR_CLAMP_TO_BORDER;
@@ -17223,6 +17314,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         const char *seedDir = nm_v2_bundle_air_seed_cache_dir();
         const bool captureDebug =
             ((req.flags & (NM_AIR_FLAG_CAPTURE_DISASM | NM_AIR_FLAG_CAPTURE_NIR)) != 0u);
+        static std::atomic<uint32_t> sAirCacheMemHits{0};
         static std::atomic<uint32_t> sAirCacheWritableHits{0};
         static std::atomic<uint32_t> sAirCacheSysHits{0};
         static std::atomic<uint32_t> sAirCachePackHits{0};
@@ -17230,12 +17322,53 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         static std::atomic<uint32_t> sAirCacheColdMisses{0};
         static std::atomic<uint32_t> sAirCacheTotalQueries{0};
         NmAirCacheKey cacheKey{};
+        NSString *memCacheKey = nil;
         bool haveKey = false;
         bool cacheHit = false;
         const uint32_t cacheChipId = st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_AIR_CHIP_ADRENO_740;
-        if (!captureDebug && (cacheDir || sysCacheDir || seedPack || seedDir)) {
+        if (!captureDebug && (cacheDir || sysCacheDir || seedPack || seedDir || !nm_v2_air_mem_cache_disabled())) {
             if (nm_air_cache_compute_key(cacheChipId, &req, &cacheKey) == NM_AIR_OK) {
                 haveKey = true;
+                if (!nm_v2_air_mem_cache_disabled()) {
+                    memCacheKey = [NSString stringWithFormat:@"%u:%s", cacheChipId, cacheKey.hex];
+                    NMV2Function *memHitFn = nil;
+                    NMV2_LOCK(st) {
+                        id existing = st->_airShaderMemCache[memCacheKey];
+                        if ([existing isKindOfClass:[NMV2Function class]]) {
+                            memHitFn = (NMV2Function *)existing;
+                            st->_airShaderMemCacheUse[memCacheKey] = @(++st->_airShaderMemCacheClock);
+                        }
+                    }
+                    if (memHitFn && memHitFn->_hasAirCompiled && memHitFn->_ir3Bytecode.length > 0) {
+                        if (fn->_hasAirCompiled) {
+                            if (!fn->_airCompiledOwner) nm_air_shader_free(&fn->_airCompiled);
+                            fn->_airCompiledOwner = nil;
+                            fn->_hasAirCompiled = NO;
+                        }
+                        nm_v2_copy_compiled_shader_state(fn, memHitFn);
+                        memcpy(fn->_fcHash, localFcHash, 32);
+                        if (effectiveCV) {
+                            fn->_constantValuesSnapshot = effectiveCV;
+                        }
+                        sAirCacheMemHits.fetch_add(1u, std::memory_order_relaxed);
+                        const uint32_t q = sAirCacheTotalQueries.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                        if (q == 1u || (q & 31u) == 0u) {
+                            const char *airRev = nm_air_compiler_revision();
+                            const char *airTag = airRev ? strstr(airRev, "+iceland-") : nullptr;
+                            airTag = airTag ? airTag + 9 : "none";
+                            os_log(nm_v2_os_log(),
+                                   "nmv2-air-cache q=%u mem=%u writable=%u sys=%u pack=%u seed=%u cold=%u rev=%{public}s",
+                                   q,
+                                   sAirCacheMemHits.load(std::memory_order_relaxed),
+                                   sAirCacheWritableHits.load(std::memory_order_relaxed),
+                                   sAirCacheSysHits.load(std::memory_order_relaxed),
+                                   sAirCachePackHits.load(std::memory_order_relaxed),
+                                   sAirCacheSeedHits.load(std::memory_order_relaxed),
+                                   sAirCacheColdMisses.load(std::memory_order_relaxed), airTag);
+                        }
+                        return YES;
+                    }
+                }
             }
         }
         if (haveKey && cacheDir) {
@@ -17296,8 +17429,9 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
             if ((q == 1u || (q & 31u) == 0u) && nm_v2_disk_cache_off_by_boot_word()) {
                 // iceland NOCACHE: the boot word nm-disk-cache=0 is seen (the run's proof, every process that compiles)
                 os_log(nm_v2_os_log(),
-                       "nmv2-air-cache q=%u writable=%u sys=%u pack=%u seed=%u cold=%u diskoff=1 rev=%{public}s",
+                       "nmv2-air-cache q=%u mem=%u writable=%u sys=%u pack=%u seed=%u cold=%u diskoff=1 rev=%{public}s",
                        q,
+                       sAirCacheMemHits.load(std::memory_order_relaxed),
                        sAirCacheWritableHits.load(std::memory_order_relaxed),
                        sAirCacheSysHits.load(std::memory_order_relaxed),
                        sAirCachePackHits.load(std::memory_order_relaxed),
@@ -17305,8 +17439,9 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                        sAirCacheColdMisses.load(std::memory_order_relaxed), airTag);
             } else if (q == 1u || (q & 31u) == 0u) {
                 os_log(nm_v2_os_log(),
-                       "nmv2-air-cache q=%u writable=%u sys=%u pack=%u seed=%u cold=%u rev=%{public}s",
+                       "nmv2-air-cache q=%u mem=%u writable=%u sys=%u pack=%u seed=%u cold=%u rev=%{public}s",
                        q,
+                       sAirCacheMemHits.load(std::memory_order_relaxed),
                        sAirCacheWritableHits.load(std::memory_order_relaxed),
                        sAirCacheSysHits.load(std::memory_order_relaxed),
                        sAirCachePackHits.load(std::memory_order_relaxed),
@@ -17676,6 +17811,20 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         }
         fn->_ir3Bytecode = [NSData dataWithBytes:compiled.ir3_bytes length:compiled.ir3_byte_count];
         fn->_hasAirCompiled = YES;
+#if NM_V2_HAS_AIR_CACHE
+        if (memCacheKey && !nm_v2_air_mem_cache_disabled() && !fn->_airCompiledOwner) {
+            // Lightweight owning snapshot: retains only compiled IR3 + reflection, never metallib/library.
+            NMV2Function *snap = [[NMV2Function alloc] init];
+            snap->_device = fn->_device;
+            snap->_functionType = fn->_functionType;
+            nm_v2_copy_compiled_shader_state(snap, fn);
+            __attribute__((objc_precise_lifetime)) NSMutableArray *dropAirShaders = nil;
+            NMV2_LOCK(st) {
+                (void)nm_v2_air_mem_cache_try_insert_locked(st, memCacheKey, fn, snap, &dropAirShaders);
+            }
+            dropAirShaders = nil;
+        }
+#endif
         return YES;
     }
 }
@@ -18975,6 +19124,89 @@ static void nm_v2_argbuf_add_struct_slots(MTLStructType *st, uint64_t baseOff,
 // callers may set label / specializedName / constant values on it without touching `src`. Every ivar
 // except the lock and the label is copied; the compiled AIR shader is borrowed from `src` (kept alive
 // through `_airCompiledOwner`) instead of duplicated.
+static void nm_v2_copy_compiled_shader_state(NMV2Function *dst, NMV2Function *src) {
+    if (!dst || !src) return;
+    dst->_ir3Bytecode = src->_ir3Bytecode;
+    dst->_immWordsData = src->_immWordsData;
+    dst->_immConstOffsetVec4 = src->_immConstOffsetVec4;
+    dst->_constsUboIdx = src->_constsUboIdx;
+    dst->_constantDataOffset = src->_constantDataOffset;
+    dst->_constantDataSize = src->_constantDataSize;
+    dst->_constlenVec4s = src->_constlenVec4s;
+    dst->_instrlenBlocks = src->_instrlenBlocks;
+    dst->_fullRegs = src->_fullRegs;
+    dst->_halfRegs = src->_halfRegs;
+    dst->_branchstack = src->_branchstack;
+    dst->_sharedSizeBytes = src->_sharedSizeBytes;
+    dst->_pvtmemSizeBytes = src->_pvtmemSizeBytes;
+    dst->_pvtmemPerWave = src->_pvtmemPerWave;
+    dst->_vsDriverParamOffsetVec4 = src->_vsDriverParamOffsetVec4;
+    dst->_vsDriverParamDwords = src->_vsDriverParamDwords;
+    dst->_vsWritesPsize = src->_vsWritesPsize;
+    dst->_vsClipMask = src->_vsClipMask;
+    dst->_shaderFlags = src->_shaderFlags;
+    dst->_csLocalIdRegid = src->_csLocalIdRegid;
+    dst->_csWgidConstid = src->_csWgidConstid;
+    dst->_csWgsizeConstid = src->_csWgsizeConstid;
+    dst->_csNumWorkgroupsConstid = src->_csNumWorkgroupsConstid;
+    dst->_csMaxWaves = src->_csMaxWaves;
+    dst->_csHasBarrier = src->_csHasBarrier;
+    dst->_vpcStride = src->_vpcStride;
+    dst->_posLoc = src->_posLoc;
+    dst->_psizeLoc = src->_psizeLoc;
+    dst->_numNonposVar = src->_numNonposVar;
+    dst->_vsOutCount = src->_vsOutCount;
+    dst->_vfdVertexRegid = src->_vfdVertexRegid;
+    dst->_vfdInstanceRegid = src->_vfdInstanceRegid;
+    dst->_psIjPerspPixelRegid = src->_psIjPerspPixelRegid;
+    dst->_psOutputRegid = src->_psOutputRegid;
+    dst->_psSysvalRegs = src->_psSysvalRegs;
+    memcpy(dst->_fsMrtRegid, src->_fsMrtRegid, sizeof(dst->_fsMrtRegid));
+    dst->_fsMrtHalfMask = src->_fsMrtHalfMask;
+    dst->_fsOutputConstMask = src->_fsOutputConstMask;
+    dst->_fsDepthRegid = src->_fsDepthRegid;
+    dst->_fsSmaskOutRegid = src->_fsSmaskOutRegid;
+    dst->_fsFragcoordCompmask = src->_fsFragcoordCompmask;
+    dst->_fsFaceRegid = src->_fsFaceRegid;
+    dst->_fsSampleIdRegid = src->_fsSampleIdRegid;
+    dst->_fsSampleMaskInRegid = src->_fsSampleMaskInRegid;
+    dst->_fsCoordXyRegid = src->_fsCoordXyRegid;
+    dst->_fsCoordZwRegid = src->_fsCoordZwRegid;
+    dst->_fsStencilrefRegid = src->_fsStencilrefRegid;
+    memcpy(dst->_fsIjRegid, src->_fsIjRegid, sizeof(dst->_fsIjRegid));
+    dst->_fsLinkFlags = src->_fsLinkFlags;
+    memcpy(dst->_vsOutReg, src->_vsOutReg, sizeof(dst->_vsOutReg));
+    memcpy(dst->_vsVpcDst, src->_vsVpcDst, sizeof(dst->_vsVpcDst));
+    dst->_fsPrefetch = src->_fsPrefetch;
+    memcpy(dst->_inlineSamplers, src->_inlineSamplers, sizeof(dst->_inlineSamplers));
+    dst->_inlineSamplerCount = src->_inlineSamplerCount;
+    dst->_uboSlotMask = src->_uboSlotMask;
+    dst->_usedBufSlotMask = src->_usedBufSlotMask;
+    dst->_rwBufSlotMask = src->_rwBufSlotMask;
+    dst->_rwTexSlotMaskLo = src->_rwTexSlotMaskLo;
+    dst->_rwTexSlotMaskHi = src->_rwTexSlotMaskHi;
+    dst->_fbFetchMask = src->_fbFetchMask;
+    dst->_subgroupSize = src->_subgroupSize;
+    dst->_maxReflectedBindlessSlot = src->_maxReflectedBindlessSlot;
+    memcpy(dst->_reflectedSlotMask, src->_reflectedSlotMask, sizeof(dst->_reflectedSlotMask));
+    dst->_hasReflectedSlotMask = src->_hasReflectedSlotMask;
+    dst->_usesArgbufSlots = src->_usesArgbufSlots;
+    dst->_usesBufferVaTable = src->_usesBufferVaTable;
+    dst->_dynTgSlotCount = src->_dynTgSlotCount;
+    memcpy(dst->_dynTgSlots, src->_dynTgSlots, sizeof(dst->_dynTgSlots));
+    dst->_usesDescSet1 = src->_usesDescSet1;
+    dst->_hasBindingReflection = src->_hasBindingReflection;
+    memcpy(dst->_bitCodeHash, src->_bitCodeHash, 32);
+    memcpy(dst->_fcHash, src->_fcHash, 32);
+#if NM_V2_HAS_AIR_COMPILER
+    if (src->_hasAirCompiled) {
+        dst->_airCompiled = src->_airCompiled;
+        dst->_airCompiledOwner = src->_airCompiledOwner ?: src;
+        dst->_hasAirCompiled = YES;
+    }
+#endif
+}
+
 static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
     if (!src) return nil;
     NMV2Function *fn = [[NMV2Function alloc] init];
@@ -19006,85 +19238,7 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
         fn->_airReflectionArguments = src->_airReflectionArguments;
         fn->_hasAirReflectionArguments = src->_hasAirReflectionArguments;
     }
-    fn->_ir3Bytecode = src->_ir3Bytecode;
-    fn->_immWordsData = src->_immWordsData;
-    fn->_immConstOffsetVec4 = src->_immConstOffsetVec4;
-    fn->_constsUboIdx = src->_constsUboIdx;
-    fn->_constantDataOffset = src->_constantDataOffset;
-    fn->_constantDataSize = src->_constantDataSize;
-    fn->_constlenVec4s = src->_constlenVec4s;
-    fn->_instrlenBlocks = src->_instrlenBlocks;
-    fn->_fullRegs = src->_fullRegs;
-    fn->_halfRegs = src->_halfRegs;
-    fn->_branchstack = src->_branchstack;
-    fn->_sharedSizeBytes = src->_sharedSizeBytes;
-    fn->_pvtmemSizeBytes = src->_pvtmemSizeBytes;
-    fn->_pvtmemPerWave = src->_pvtmemPerWave;
-    fn->_vsDriverParamOffsetVec4 = src->_vsDriverParamOffsetVec4;
-    fn->_vsDriverParamDwords = src->_vsDriverParamDwords;
-    fn->_vsWritesPsize = src->_vsWritesPsize;
-    fn->_vsClipMask = src->_vsClipMask;
-    fn->_shaderFlags = src->_shaderFlags;
-    fn->_csLocalIdRegid = src->_csLocalIdRegid;
-    fn->_csWgidConstid = src->_csWgidConstid;
-    fn->_csWgsizeConstid = src->_csWgsizeConstid;
-    fn->_csNumWorkgroupsConstid = src->_csNumWorkgroupsConstid;
-    fn->_csMaxWaves = src->_csMaxWaves;
-    fn->_csHasBarrier = src->_csHasBarrier;
-    fn->_vpcStride = src->_vpcStride;
-    fn->_posLoc = src->_posLoc;
-    fn->_psizeLoc = src->_psizeLoc;
-    fn->_numNonposVar = src->_numNonposVar;
-    fn->_vsOutCount = src->_vsOutCount;
-    fn->_vfdVertexRegid = src->_vfdVertexRegid;
-    fn->_vfdInstanceRegid = src->_vfdInstanceRegid;
-    fn->_psIjPerspPixelRegid = src->_psIjPerspPixelRegid;
-    fn->_psOutputRegid = src->_psOutputRegid;
-    fn->_psSysvalRegs = src->_psSysvalRegs;
-    memcpy(fn->_fsMrtRegid, src->_fsMrtRegid, sizeof(fn->_fsMrtRegid));
-    fn->_fsMrtHalfMask = src->_fsMrtHalfMask;
-    fn->_fsOutputConstMask = src->_fsOutputConstMask;
-    fn->_fsDepthRegid = src->_fsDepthRegid;
-    fn->_fsSmaskOutRegid = src->_fsSmaskOutRegid;
-    fn->_fsFragcoordCompmask = src->_fsFragcoordCompmask;
-    fn->_fsFaceRegid = src->_fsFaceRegid;
-    fn->_fsSampleIdRegid = src->_fsSampleIdRegid;
-    fn->_fsSampleMaskInRegid = src->_fsSampleMaskInRegid;
-    fn->_fsCoordXyRegid = src->_fsCoordXyRegid;
-    fn->_fsCoordZwRegid = src->_fsCoordZwRegid;
-    fn->_fsStencilrefRegid = src->_fsStencilrefRegid;
-    memcpy(fn->_fsIjRegid, src->_fsIjRegid, sizeof(fn->_fsIjRegid));
-    fn->_fsLinkFlags = src->_fsLinkFlags;
-    memcpy(fn->_vsOutReg, src->_vsOutReg, sizeof(fn->_vsOutReg));
-    memcpy(fn->_vsVpcDst, src->_vsVpcDst, sizeof(fn->_vsVpcDst));
-    fn->_fsPrefetch = src->_fsPrefetch;
-    memcpy(fn->_inlineSamplers, src->_inlineSamplers, sizeof(fn->_inlineSamplers));
-    fn->_inlineSamplerCount = src->_inlineSamplerCount;
-    fn->_uboSlotMask = src->_uboSlotMask;
-    fn->_usedBufSlotMask = src->_usedBufSlotMask;
-    fn->_rwBufSlotMask = src->_rwBufSlotMask;
-    fn->_rwTexSlotMaskLo = src->_rwTexSlotMaskLo;
-    fn->_rwTexSlotMaskHi = src->_rwTexSlotMaskHi;
-    fn->_fbFetchMask = src->_fbFetchMask;
-    fn->_subgroupSize = src->_subgroupSize;
-    fn->_maxReflectedBindlessSlot = src->_maxReflectedBindlessSlot;
-    memcpy(fn->_reflectedSlotMask, src->_reflectedSlotMask, sizeof(fn->_reflectedSlotMask));
-    fn->_hasReflectedSlotMask = src->_hasReflectedSlotMask;
-    fn->_usesArgbufSlots = src->_usesArgbufSlots;
-    fn->_usesBufferVaTable = src->_usesBufferVaTable;
-    fn->_dynTgSlotCount = src->_dynTgSlotCount;
-    memcpy(fn->_dynTgSlots, src->_dynTgSlots, sizeof(fn->_dynTgSlots));
-    fn->_usesDescSet1 = src->_usesDescSet1;
-    fn->_hasBindingReflection = src->_hasBindingReflection;
-    memcpy(fn->_bitCodeHash, src->_bitCodeHash, 32);
-    memcpy(fn->_fcHash, src->_fcHash, 32);
-#if NM_V2_HAS_AIR_COMPILER
-    if (src->_hasAirCompiled) {
-        fn->_airCompiled = src->_airCompiled;
-        fn->_hasAirCompiled = YES;
-        fn->_airCompiledOwner = src->_airCompiledOwner ?: src;
-    }
-#endif
+    nm_v2_copy_compiled_shader_state(fn, src);
     return fn;
 }
 
@@ -33126,12 +33280,15 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
 - (void)unloadShaderCaches {
     NMV2DeviceState *st = nm_v2_state(self);
     if (!st) return;
-    __attribute__((objc_precise_lifetime)) NSMutableDictionary<NSString *, id> *dropPipelines = nil;
+    __attribute__((objc_precise_lifetime)) NSMutableArray *dropPipelines = nil;
+    __attribute__((objc_precise_lifetime)) NSMutableArray *dropAirShaders = nil;
     __attribute__((objc_precise_lifetime)) NSMutableDictionary *dropStitched = nil;
     NMV2_LOCK(st) {
         if (st->_pipelineCache.count > 0u) {
-            dropPipelines = st->_pipelineCache;
-            st->_pipelineCache = [[NSMutableDictionary alloc] init];
+            dropPipelines = nm_v2_lru_evict_to_count(st->_pipelineCache, st->_pipelineCacheUse, 0u);
+        }
+        if (st->_airShaderMemCache.count > 0u) {
+            dropAirShaders = nm_v2_lru_evict_to_count(st->_airShaderMemCache, st->_airShaderMemCacheUse, 0u);
         }
         if (st->_stitchedLibCache.count > 0u) {
             dropStitched = st->_stitchedLibCache;
@@ -33139,6 +33296,7 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
         }
     }
     dropPipelines = nil;
+    dropAirShaders = nil;
     dropStitched = nil;
     [st _releaseIdleShaderAndSdsSlabs];
     [st _trimExpiredOwnedTexBosAtNs:UINT64_MAX];
@@ -37836,6 +37994,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     NMV2_LOCK(st) {
         id cached = st->_pipelineCache[cacheKey];
         if ([cached isKindOfClass:[NMV2ComputePipelineState class]]) {
+            st->_pipelineCacheUse[cacheKey] = @(++st->_pipelineCacheClock);
             return (id<MTLComputePipelineState>)cached;
         }
     }
@@ -37956,13 +38115,16 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     pso->_linkedFunctionsDescriptor = linkedFunctions ? [linkedFunctions copy] : nil;
     pso->_preloadedLibraries = preloadedLibraries.count > 0 ? [preloadedLibraries copy] : nil;
     pso->_isTpgSpecialized = hasLocalOverride;
-    __attribute__((objc_precise_lifetime)) NSMutableDictionary<NSString *, id> *dropPipelines = nil;
+    __attribute__((objc_precise_lifetime)) NSMutableArray *dropPipelines = nil;
     NMV2_LOCK(st) {
-        if (st->_pipelineCache.count >= nm_v2_pipeline_cache_max_entries()) {
-            dropPipelines = st->_pipelineCache;
-            st->_pipelineCache = [[NSMutableDictionary alloc] init];
+        const NSUInteger maxEntries = nm_v2_pipeline_cache_max_entries();
+        if (!st->_pipelineCache[cacheKey] && st->_pipelineCache.count >= maxEntries) {
+            const NSUInteger dropN = std::max<NSUInteger>(1u, maxEntries / 4u);
+            const NSUInteger target = (maxEntries > dropN) ? (maxEntries - dropN) : 0u;
+            dropPipelines = nm_v2_lru_evict_to_count(st->_pipelineCache, st->_pipelineCacheUse, target);
         }
         st->_pipelineCache[cacheKey] = pso;
+        st->_pipelineCacheUse[cacheKey] = @(++st->_pipelineCacheClock);
     }
     dropPipelines = nil;
     return pso;
@@ -38610,6 +38772,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     NMV2_LOCK(st) {
         id cached = st->_pipelineCache[cacheKey];
         if ([cached isKindOfClass:[NMV2RenderPipelineState class]]) {
+            st->_pipelineCacheUse[cacheKey] = @(++st->_pipelineCacheClock);
             return (id<MTLRenderPipelineState>)cached;
         }
     }
@@ -39023,13 +39186,16 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             }
         }
     }
-    __attribute__((objc_precise_lifetime)) NSMutableDictionary<NSString *, id> *dropPipelines = nil;
+    __attribute__((objc_precise_lifetime)) NSMutableArray *dropPipelines = nil;
     NMV2_LOCK(st) {
-        if (st->_pipelineCache.count >= nm_v2_pipeline_cache_max_entries()) {
-            dropPipelines = st->_pipelineCache;
-            st->_pipelineCache = [[NSMutableDictionary alloc] init];
+        const NSUInteger maxEntries = nm_v2_pipeline_cache_max_entries();
+        if (!st->_pipelineCache[cacheKey] && st->_pipelineCache.count >= maxEntries) {
+            const NSUInteger dropN = std::max<NSUInteger>(1u, maxEntries / 4u);
+            const NSUInteger target = (maxEntries > dropN) ? (maxEntries - dropN) : 0u;
+            dropPipelines = nm_v2_lru_evict_to_count(st->_pipelineCache, st->_pipelineCacheUse, target);
         }
         st->_pipelineCache[cacheKey] = pso;
+        st->_pipelineCacheUse[cacheKey] = @(++st->_pipelineCacheClock);
     }
     dropPipelines = nil;
     return pso;
@@ -40028,6 +40194,91 @@ extern "C" uint64_t nm_v2_host_test_owned_tex_pool_count(id<MTLDevice> device) {
         cnt = (uint64_t)st->_idleOwnedTexBos.size();
     }
     return cnt;
+}
+
+extern "C" BOOL nm_v2_host_test_w4_cache_lru_ok(id<MTLDevice> device) {
+    if (nm_v2_pipeline_cache_max_entries() < 512u) return NO;
+    if (nm_v2_air_shader_mem_cache_max_entries() < 256u) return NO;
+#if NM_V2_HAS_AIR_COMPILER
+    const char *orig = getenv("NATIVE_METAL_AIR_COMPILER_IDLE_MS");
+    std::string saved = orig ? std::string(orig) : std::string();
+    const bool hadOrig = (orig != nullptr);
+    unsetenv("NATIVE_METAL_AIR_COMPILER_IDLE_MS");
+    const uint64_t defNs = nm_v2_air_compiler_idle_teardown_ns();
+    if (hadOrig) setenv("NATIVE_METAL_AIR_COMPILER_IDLE_MS", saved.c_str(), 1);
+    if (defNs != 120000ULL * 1000ULL * 1000ULL) return NO;
+#endif
+    NSMutableDictionary<NSString *, id> *d = [[NSMutableDictionary alloc] init];
+    NSMutableDictionary<NSString *, NSNumber *> *u = [[NSMutableDictionary alloc] init];
+    uint64_t clk = 0ULL;
+    for (NSUInteger i = 0u; i < 8u; ++i) {
+        NSString *k = [NSString stringWithFormat:@"k%lu", (unsigned long)i];
+        d[k] = k;
+        u[k] = @(++clk);
+    }
+    // Touch k0 so it becomes newest; k1 and k2 must be evicted first when trimming 8 -> 6 (25%).
+    u[@"k0"] = @(++clk);
+    NSMutableArray *evicted = nm_v2_lru_evict_to_count(d, u, 6u);
+    const BOOL ok = (evicted.count == 2u) &&
+                    (d.count == 6u) && (u.count == 6u) &&
+                    (d[@"k0"] != nil) && (d[@"k7"] != nil) &&
+                    (d[@"k1"] == nil) && (d[@"k2"] == nil);
+    if (!ok) return NO;
+    NSMutableArray *cleared = nm_v2_lru_evict_to_count(d, u, 0u);
+    if (!(cleared.count == 6u && d.count == 0u && u.count == 0u)) return NO;
+
+#if NM_V2_HAS_AIR_COMPILER
+    // Verify concurrent duplicate AIR mem-cache insert ownership transfer (no UAF/double-free/leak).
+    NMV2DeviceState *st = nm_v2_state(device);
+    if (!st) return NO;
+    NSString *dupKey = @"__w4a_dup_insert_test__";
+    BOOL dupOk = NO;
+    @autoreleasepool {
+        NMV2Function *fnA = [[NMV2Function alloc] init];
+        NMV2Function *snapA = [[NMV2Function alloc] init];
+        fnA->_hasAirCompiled = YES;
+        fnA->_airCompiled.ir3_bytes = (uint8_t *)malloc(16u);
+        fnA->_airCompiled.ir3_byte_count = 16u;
+        memset(fnA->_airCompiled.ir3_bytes, 0xA5, 16u);
+        nm_v2_copy_compiled_shader_state(snapA, fnA);
+        NMV2Function *fnB = [[NMV2Function alloc] init];
+        NMV2Function *snapB = [[NMV2Function alloc] init];
+        fnB->_hasAirCompiled = YES;
+        fnB->_airCompiled.ir3_bytes = (uint8_t *)malloc(16u);
+        fnB->_airCompiled.ir3_byte_count = 16u;
+        memset(fnB->_airCompiled.ir3_bytes, 0x5A, 16u);
+        nm_v2_copy_compiled_shader_state(snapB, fnB);
+        __attribute__((objc_precise_lifetime)) NSMutableArray *dropped = nil;
+        BOOL wonA = NO;
+        BOOL wonB = NO;
+        NMV2_LOCK(st) {
+            wonA = nm_v2_air_mem_cache_try_insert_locked(st, dupKey, fnA, snapA, &dropped);
+            wonB = nm_v2_air_mem_cache_try_insert_locked(st, dupKey, fnB, snapB, &dropped);
+        }
+        dropped = nil;
+        dupOk = wonA && !wonB &&
+                snapA->_hasAirCompiled && snapA->_airCompiledOwner == nil &&
+                fnA->_airCompiledOwner == snapA &&
+                !snapB->_hasAirCompiled && snapB->_airCompiledOwner == nil &&
+                fnB->_hasAirCompiled && fnB->_airCompiledOwner == nil;
+        // Release losing snapB first; fnB must still validly own its own buffer.
+        snapB = nil;
+        if (!fnB->_airCompiled.ir3_bytes || fnB->_airCompiled.ir3_bytes[0] != 0x5A) {
+            dupOk = NO;
+        }
+        fnB = nil;
+        NMV2_LOCK(st) {
+            [st->_airShaderMemCache removeObjectForKey:dupKey];
+            [st->_airShaderMemCacheUse removeObjectForKey:dupKey];
+        }
+        fnA = nil;
+        snapA = nil;
+    }
+    return dupOk;
+#else
+    (void)device;
+    return YES;
+#endif
 }
 
 extern "C" uint32_t nm_v2_host_test_texture_hw_sample_count(id<MTLTexture> tex) {

@@ -2651,34 +2651,53 @@ impl CommandPlan {
         let mut cur_pass_id = 0u32;
         let mut cur_pass_unsplittable = false;
 
-        // R16-2: 2-slot MRU cache avoids FxHashMap lookup on repeated IB/pool/shader/RT tokens.
-        let mut last_res0: ((u64, u32), u32) = ((0, 0), 0);
-        let mut last_res1: ((u64, u32), u32) = ((0, 0), 0);
+        // R16-2 / v504 (UniXNU/NativeMetal#100): 256-slot direct-mapped generation-stamped L1
+        // cache (4 KiB) in `PrepareScratch` so multi-resource draws (10-25 bound textures/UBOs
+        // per draw) hit in ~2 cycles instead of missing a 2-slot MRU and probing `FxHashMap`.
+        #[cold]
+        #[inline(never)]
+        fn ensure_res_miss(
+            registry: &ResourceRegistry,
+            tok: NmResourceToken,
+            key: (u64, u32),
+            resources: &mut Vec<NmResourceDescriptor>,
+            map: &mut crate::FxHashMap<(u64, u32), u32>,
+        ) -> Result<u32, PlanError> {
+            let managed = registry.get_live(tok)?;
+            let idx = resources.len() as u32;
+            resources.push(managed.descriptor);
+            map.insert(key, idx);
+            Ok(idx)
+        }
+        if scratch.ensure_res_dm.len() != 256 {
+            scratch.ensure_res_dm.resize(256, (0, 0, 0, 0));
+            scratch.ensure_res_gen = 0;
+        }
+        scratch.ensure_res_gen = scratch.ensure_res_gen.wrapping_add(1);
+        if scratch.ensure_res_gen == 0 {
+            scratch.ensure_res_dm.fill((0, 0, 0, 0));
+            scratch.ensure_res_gen = 1;
+        }
+        let ensure_res_dm = &mut scratch.ensure_res_dm;
+        let ensure_res_cur_gen = scratch.ensure_res_gen;
         let mut ensure_res = |tok: NmResourceToken,
                               resources: &mut Vec<NmResourceDescriptor>,
                               map: &mut crate::FxHashMap<(u64, u32), u32>|
          -> Result<u32, PlanError> {
             let key = (tok.id, tok.generation);
+            let slot = ((key.0.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 56) as usize;
+            let ent = &mut ensure_res_dm[slot];
+            if key.0 != 0 && ent.3 == ensure_res_cur_gen && ent.0 == key.0 && ent.1 == key.1 {
+                return Ok(ent.2);
+            }
+            let idx = if let Some(&i) = map.get(&key) {
+                i
+            } else {
+                ensure_res_miss(registry, tok, key, resources, map)?
+            };
             if key.0 != 0 {
-                if last_res0.0 == key {
-                    return Ok(last_res0.1);
-                }
-                if last_res1.0 == key {
-                    core::mem::swap(&mut last_res0, &mut last_res1);
-                    return Ok(last_res0.1);
-                }
+                *ent = (key.0, key.1, idx, ensure_res_cur_gen);
             }
-            if let Some(&idx) = map.get(&key) {
-                last_res1 = last_res0;
-                last_res0 = (key, idx);
-                return Ok(idx);
-            }
-            let managed = registry.get_live(tok)?;
-            let idx = resources.len() as u32;
-            resources.push(managed.descriptor);
-            map.insert(key, idx);
-            last_res1 = last_res0;
-            last_res0 = (key, idx);
             Ok(idx)
         };
 
@@ -6675,6 +6694,8 @@ fn has_pass_flag(flags: &[u8], pass_id: u32, bit: u8) -> bool {
 #[derive(Debug, Default)]
 pub struct PrepareScratch {
     res_index_by_id: crate::FxHashMap<(u64, u32), u32>,
+    ensure_res_dm: Vec<(u64, u32, u32, u32)>,
+    ensure_res_gen: u32,
     hazards: HazardTracker,
     pass_flags: Vec<u8>,
     pass_draw_counts: Vec<u32>,

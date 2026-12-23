@@ -116,6 +116,7 @@ extern "C" uint64_t nm_v2_host_test_texture_iosurface_root_token(id<MTLTexture> 
 extern "C" uint32_t nm_v2_host_test_texture_iosurface_root_access_mask(id<MTLTexture> tex);
 extern "C" BOOL nm_v2_host_test_has_air_compiler(id<MTLDevice> device);
 extern "C" BOOL nm_v2_host_test_touch_air_compiler(id<MTLDevice> device);
+extern "C" BOOL nm_v2_host_test_w4_cache_lru_ok(id<MTLDevice> device);
 extern "C" uint64_t nm_v2_host_test_owned_tex_pool_count(id<MTLDevice> device);
 #include <CommonCrypto/CommonDigest.h>
 extern "C" NSData *nm_v2_host_test_wrap_air_bitcode_as_mtlb(const uint8_t *bytes, size_t len,
@@ -3675,6 +3676,11 @@ static void test_a7w_mid_cb_signal_fifo(id<MTLDevice>) {
            __atomic_load_n(&handlerSawSignal, __ATOMIC_RELAXED));
 }
 
+static void test_w4_pso_lru_and_air_mem_cache(id<MTLDevice> dev) {
+    assert(nm_v2_host_test_w4_cache_lru_ok(dev));
+    printf("PASS: test_w4_pso_lru_and_air_mem_cache\n");
+}
+
 #if !defined(NM_V2_NO_AIR_COMPILER)
 static void test_r9_air_compiler_idle_teardown(void) {
     const char *origEnv = getenv("NATIVE_METAL_AIR_COMPILER_IDLE_MS");
@@ -5140,6 +5146,7 @@ int main() {
         NMV2_RUN_TEST(test_r4_purgeable_memory_chrome_and_gl_apis, dev);
         NMV2_RUN_TEST(test_r5_unload_shader_caches_and_iosurface_lru, dev);
         NMV2_RUN_TEST(test_r7_single_sample_and_staging_pool, dev);
+        NMV2_RUN_TEST(test_w4_pso_lru_and_air_mem_cache, dev);
         NMV2_RUN_TEST(test_gbo_memory_pressure_trims_idle_bo_pools, dev);
         NMV2_RUN_TEST(test_prst_pool_reinit_zeroes_recycled_textures, dev);
         NMV2_RUN_TEST(test_nmx_rb_drain_counts_render_barriers, dev);
