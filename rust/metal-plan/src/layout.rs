@@ -671,6 +671,13 @@ const fn align_up_u32(v: u32, a: u32) -> u32 {
     (v + a - 1) / a * a
 }
 
+/// Includes packed D24S8. Only D32S8 needs an extra plane in the same allocation.
+pub(crate) const fn format_has_stencil(fmt: u16) -> bool {
+    fmt == PixelFormat::Stencil8 as u16
+        || fmt == PixelFormat::Depth24Stencil8 as u16
+        || fmt == PixelFormat::Depth32FloatStencil8 as u16
+}
+
 /// Depth plane cpp for A740 GMEM (`Depth32FloatStencil8` depth plane is 4B; stencil plane is separate).
 pub const fn bytes_per_pixel_gmem(pixel_format: u16) -> u32 {
     if pixel_format == PixelFormat::Depth32FloatStencil8 as u16 {
@@ -715,11 +722,8 @@ pub fn attachment_safe_for_fast_gmem_resolve_msaa(
         return false;
     }
     let eff_samples = samples.max(1);
-    // Stage B Run #8: Support standalone Stencil8 (253) and combined Depth32FloatStencil8 (260)
-    // in GMEM, including transient AND persistent TILE6_3 DDR LOAD/STORE via RB_STENCIL_BUFFER_*.
-    if desc.pixel_format == PixelFormat::Stencil8 as u16
-        || desc.pixel_format == PixelFormat::Depth32FloatStencil8 as u16
-    {
+    // Either depth or stencil may require TILE6_3 DDR LOAD/STORE.
+    if format_has_stencil(desc.pixel_format) {
         if desc.layout == ImageLayout::Ubwc4 as u16 {
             return false;
         }
@@ -759,9 +763,7 @@ pub fn attachment_safe_for_fast_gmem_resolve_msaa(
         return true;
     }
     let is_depth = desc.pixel_format == PixelFormat::Depth16Unorm as u16
-        || desc.pixel_format == PixelFormat::Depth32Float as u16
-        || desc.pixel_format == PixelFormat::Stencil8 as u16
-        || desc.pixel_format == PixelFormat::Depth32FloatStencil8 as u16;
+        || desc.pixel_format == PixelFormat::Depth32Float as u16;
     // Contract 7 (#228.2): Linear Depth/Stencil (TILE6_LINEAR) is unsupported by A740 HW.
     if is_depth && needs_mem_io && desc.layout == ImageLayout::Linear as u16 {
         return false;

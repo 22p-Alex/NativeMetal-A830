@@ -251,6 +251,18 @@ static uint8_t pass_color_mask(const RenderPass &rp) {
     }
     return mask;
 }
+// D24S8 stores both aspects in the depth plane. It still needs stencil tests,
+// independently of whether the pass programs a separate RB_STENCIL_BUFFER.
+static bool format_has_stencil(uint16_t fmt) {
+    return fmt == NM_FMT_STENCIL8 || fmt == NM_FMT_DEPTH32_FLOAT_STENCIL8 || fmt == NM_FMT_DEPTH24_STENCIL8;
+}
+
+static bool pass_has_stencil(const NmRenderPassBeginPayload &rp) {
+    const auto &ds = rp.depth_stencil;
+    return rp.has_depth_stencil && (format_has_stencil(ds.pixel_format) ||
+                                    (ds.flags & NM_ATT_FLAG_HAS_SEPARATE_STENCIL) != 0u);
+}
+
 // NM0: RD_CHIP_ID of the A8XX instantiation = chip of the last emit_batch (A830 or A840).
 std::atomic<uint32_t> g_rd_chip_id{NM_ADRENO840_CHIP_ID};
 
@@ -2422,26 +2434,30 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             auto &ds = out->rp.depth_stencil;
                             const bool is_s8 = (ds.pixel_format == NM_FMT_STENCIL8);
                             const bool has_sep = ((ds.flags & NM_ATT_FLAG_HAS_SEPARATE_STENCIL) != 0u);
-                            const bool has_s =
-                                is_s8 || (ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) ||
-                                (ds.pixel_format == NM_FMT_DEPTH24_STENCIL8) || has_sep;
+                            const bool has_s = pass_has_stencil(out->rp);
                             const bool d_clr = !is_s8 && (ds.load_action == NM_LOAD_ACTION_CLEAR);
                             const uint32_t s_load = (ds.flags & NM_ATT_FLAG_HAS_STENCIL_ACTIONS)
                                 ? ((ds.flags >> NM_ATT_FLAG_STENCIL_LOAD_SHIFT) &
                                    NM_ATT_FLAG_STENCIL_LOAD_MASK)
                                 : ds.load_action;
                             const bool s_clr = has_s && (s_load == NM_LOAD_ACTION_CLEAR);
+                            // D24S8 shares a single GMEM store. Load the untouched aspect before the
+                            // masked clear when the client needs its old contents. Budget the extra load.
+                            const bool packed = ds.pixel_format == NM_FMT_DEPTH24_STENCIL8;
+                            const bool keep_depth = packed && s_clr && ds.load_action == NM_LOAD_ACTION_LOAD;
+                            const bool keep_stencil = packed && d_clr && s_load == NM_LOAD_ACTION_LOAD;
+                            if (keep_depth || keep_stencil) ++cleared_atts;
                             if (d_clr) {
                                 ds.store_action = NM_STORE_ACTION_STORE;
                                 cleared_atts += 1u;
                                 out->needed = true;
                             } else {
-                                ds.load_action = NM_LOAD_ACTION_DONT_CARE;
+                                ds.load_action = keep_depth ? NM_LOAD_ACTION_LOAD : NM_LOAD_ACTION_DONT_CARE;
                                 ds.store_action = NM_STORE_ACTION_DONT_CARE;
                             }
                             if (has_s) {
                                 const uint32_t ns_load =
-                                    s_clr ? NM_LOAD_ACTION_CLEAR : NM_LOAD_ACTION_DONT_CARE;
+                                    s_clr ? NM_LOAD_ACTION_CLEAR : keep_stencil ? NM_LOAD_ACTION_LOAD : NM_LOAD_ACTION_DONT_CARE;
                                 const uint32_t ns_store =
                                     s_clr ? NM_STORE_ACTION_STORE : NM_STORE_ACTION_DONT_CARE;
                                 ds.flags = NM_ATT_FLAG_HAS_STENCIL_ACTIONS |
@@ -2515,18 +2531,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         }
                         if (r.has_depth_stencil) {
                             const auto &ds = r.depth_stencil;
-                            const bool is_s8_only = (ds.pixel_format == NM_FMT_STENCIL8);
                             const bool has_sep = ((ds.flags & NM_ATT_FLAG_HAS_SEPARATE_STENCIL) != 0u);
-                            const bool ds_embedded_stencil =
-                                is_s8_only || (ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
+                            const bool ds_embedded_stencil = format_has_stencil(ds.pixel_format);
                             // Contract 7 (#228.1 & #228.2 + Stage B Run #8): Sysmem supports TILE6_3/UBWC4
-                            // D16/D32F and TILE6_3 STENCIL8 / DEPTH32_FLOAT_STENCIL8; MSAA clears use the
+                            // D16/D32F and TILE6_3 S8 / D24S8 / D32S8; MSAA clears use the
                             // shared empty-body GMEM Clear+Store pre-pass planner below.
                             if ((ds.pixel_format != NM_FMT_DEPTH32_FLOAT &&
                                  ds.pixel_format != NM_FMT_DEPTH16_UNORM &&
-                                 ds.pixel_format != NM_FMT_STENCIL8 &&
-                                 ds.pixel_format != NM_FMT_DEPTH24_STENCIL8 &&
-                                 ds.pixel_format != NM_FMT_DEPTH32_FLOAT_STENCIL8) ||
+                                 !ds_embedded_stencil) ||
                                 ds.layout == NM_LAYOUT_LINEAR ||
                                 (ds_embedded_stencil && ds.layout == NM_LAYOUT_UBWC_4)) {
                                 return false;
@@ -2542,7 +2554,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 return false;
                             }
                             if (has_sep) {
-                                if (!sep_stencil_ptr || is_s8_only ||
+                                if (!sep_stencil_ptr || ds.pixel_format == NM_FMT_STENCIL8 ||
+                                    ds.pixel_format == NM_FMT_DEPTH24_STENCIL8 ||
                                     (sep_stencil_ptr->pixel_format != NM_FMT_STENCIL8 &&
                                      sep_stencil_ptr->pixel_format != NM_FMT_DEPTH32_FLOAT_STENCIL8) ||
                                     sep_stencil_ptr->layout != NM_LAYOUT_TILED_6_3 ||
@@ -2994,11 +3007,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         gmem_pstate.has_depth_plane =
                             rp.has_depth_stencil && !gmem_pstate.ds_is_s8_only;
                         gmem_pstate.fb_load_offsets = &body_fb_load_offsets;
-                        gmem_pstate.has_stencil_plane =
-                            rp.has_depth_stencil &&
-                            (rp.depth_stencil.pixel_format == NM_FMT_STENCIL8 ||
-                             rp.depth_stencil.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8 ||
-                             has_sep_stencil);
+                        gmem_pstate.has_stencil_plane = pass_has_stencil(rp);
                         gmem_pstate.color_count = rp.color_count;
                         gmem_pstate.color_mask = pass_color_mask(rp);
                         gmem_pstate.fb_load_offsets = &body_fb_load_offsets;
@@ -3266,8 +3275,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     }
                                     if (ds.store_action == NM_STORE_ACTION_STORE) tile_ctrl_words += 28ULL;
                                 }
-                                if (is_s8_only || ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8 ||
-                                    (ds.flags & NM_ATT_FLAG_HAS_SEPARATE_STENCIL) != 0u) {
+                                if (pass_has_stencil(r)) {
                                     const auto &st_att =
                                         ((ds.flags & NM_ATT_FLAG_HAS_SEPARATE_STENCIL) != 0u && sep_stencil_ptr)
                                             ? *sep_stencil_ptr
@@ -3757,10 +3765,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     p2_pstate.has_depth_plane =
                                         cand_rp.has_depth_stencil && !p2_pstate.ds_is_s8_only;
                                     p2_pstate.fb_load_offsets = &cand_p2_fb_load_offsets;
-                                    p2_pstate.has_stencil_plane =
-                                        cand_rp.has_depth_stencil &&
-                                        (cand_rp.depth_stencil.pixel_format == NM_FMT_STENCIL8 ||
-                                         cand_rp.depth_stencil.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
+                                    p2_pstate.has_stencil_plane = pass_has_stencil(cand_rp);
                                     p2_pstate.color_count = cand_rp.color_count;
                                     p2_pstate.color_mask = pass_color_mask(cand_rp);
                                     p2_pstate.fb_load_offsets = &cand_p2_fb_load_offsets;
@@ -4929,8 +4934,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         if (rp.has_depth_stencil) {
                             auto &ds = rp.depth_stencil;
                             const bool is_s8 = (ds.pixel_format == NM_FMT_STENCIL8);
-                            const bool has_s = is_s8 || (ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) ||
-                                               (ds.pixel_format == NM_FMT_DEPTH24_STENCIL8) || has_sep_stencil;
+                            const bool has_s = pass_has_stencil(rp);
                             if (!is_s8 && ds.load_action == NM_LOAD_ACTION_CLEAR) {
                                 ds.load_action = NM_LOAD_ACTION_LOAD;
                             }
@@ -5117,11 +5121,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         rp.has_depth_stencil && (rp.depth_stencil.pixel_format == NM_FMT_STENCIL8);
                     cur_pass_state.has_depth_plane =
                         rp.has_depth_stencil && !cur_pass_state.ds_is_s8_only;
-                    cur_pass_state.has_stencil_plane =
-                        rp.has_depth_stencil &&
-                        (rp.depth_stencil.pixel_format == NM_FMT_STENCIL8 ||
-                         rp.depth_stencil.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8 ||
-                         has_sep_stencil);
+                    cur_pass_state.has_stencil_plane = pass_has_stencil(rp);
                     cur_pass_state.color_count = rp.color_count;
                     cur_pass_state.color_mask = pass_color_mask(rp);
 #if NM_PM4_GEN8

@@ -654,10 +654,10 @@ bool attachment_safe_for_fast_gmem_resolve(const NmRenderPassAttachmentDesc &att
         }
     }
 
-    // Stage B Run #8: Support BOTH standalone STENCIL8 (253) and combined DEPTH32_FLOAT_STENCIL8 (260)
-    // in GMEM, including transient (DONT_CARE/CLEAR + DONT_CARE) AND persistent TILE6_3 DDR LOAD/STORE
-    // via A740 separate RB_STENCIL_BUFFER_* (Mesa tu_cmd_buffer.cc:814-841, tu_clear_blit.cc:2470-2485).
-    if (att.pixel_format == NM_FMT_STENCIL8 || att.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+    // Either aspect may require DDR traffic, even if depth itself is transient.
+    // Only D32S8 has an additional stencil plane in the same allocation.
+    if (att.pixel_format == NM_FMT_STENCIL8 || att.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8 ||
+        att.pixel_format == NM_FMT_DEPTH24_STENCIL8) {
         if (att.layout == NM_LAYOUT_UBWC_4 || is_resolve_target) return false;
         uint32_t s_load = 0u, s_store = 0u;
         extract_stencil_actions(att, s_load, s_store);
@@ -692,7 +692,7 @@ bool attachment_safe_for_fast_gmem_resolve(const NmRenderPassAttachmentDesc &att
             tiled.pixel_height_aligned < aligned_h) {
             return false;
         }
-        if (!is_s8_only) {
+        if (att.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
             uint64_t st_off = 0ULL;
             NmA740Tiled63Layout st_layout{};
             if (nm_a740_compute_d32s8_stencil_plane(
@@ -1498,7 +1498,7 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
             return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
         }
         if (has_sep_stencil) {
-            if (is_s8_only || !sep_stencil ||
+            if (is_s8_only || ds.pixel_format == NM_FMT_DEPTH24_STENCIL8 || !sep_stencil ||
                 (sep_stencil->pixel_format != NM_FMT_STENCIL8 &&
                  sep_stencil->pixel_format != NM_FMT_DEPTH32_FLOAT_STENCIL8)) {
                 return NM_EMIT_ERR_UNSUPPORTED_FEATURE;

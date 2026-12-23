@@ -32,7 +32,7 @@ use native_metal_schema::{
 use crate::layout::{
     bytes_per_pixel, compute_linear_mip_layout_with_pitch0,
     decide_render_mode_for_pass_mrt_checked_for_chip,
-    validate_tiled63_surface, GmemAttachmentCheck, RenderModeDecision,
+    format_has_stencil, validate_tiled63_surface, GmemAttachmentCheck, RenderModeDecision,
 };
 use crate::render_pass::{
     DepthStencilState, RenderPassAttachment, RenderPassDescriptor, RenderPipelineMrtExt,
@@ -3564,14 +3564,14 @@ impl CommandPlan {
                             let is_s8_only = rdesc.pixel_format
                                 == native_metal_schema::PixelFormat::Stencil8 as u16;
                             let has_sep_stencil = sep_stencil_entry.is_some();
-                            if has_sep_stencil && is_s8_only {
+                            let packed = rdesc.pixel_format == PixelFormat::Depth24Stencil8 as u16;
+                            if (has_sep_stencil && (is_s8_only || packed))
+                                || (packed && !native_metal_schema::is_gen8_adreno_chip(self.chip_id))
+                            {
                                 return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
                             }
                             let has_embedded_stencil = !has_sep_stencil
-                                && (is_s8_only
-                                    || rdesc.pixel_format
-                                        == native_metal_schema::PixelFormat::Depth32FloatStencil8
-                                            as u16);
+                                && format_has_stencil(rdesc.pixel_format);
                             let depth_needs_io = !is_s8_only
                                 && (matches!(ds.load_action, LoadAction::Load)
                                     || matches!(ds.store_action, StoreAction::Store));
@@ -3600,11 +3600,7 @@ impl CommandPlan {
                             let ds_is_cleared = (!is_s8_only
                                 && matches!(ds.load_action, LoadAction::Clear))
                                 || emb_stencil_clears;
-                            if (has_embedded_stencil
-                                || rdesc.pixel_format
-                                    == native_metal_schema::PixelFormat::Depth32FloatStencil8 as u16)
-                                && needs_io
-                            {
+                            if format_has_stencil(rdesc.pixel_format) && needs_io {
                                 if rdesc.layout != native_metal_schema::ImageLayout::Tiled6_3 as u16
                                     || crate::layout::validate_tiled63_surface(&rdesc, samples)
                                         .is_none()
@@ -3811,9 +3807,7 @@ impl CommandPlan {
                                 registry.get_live(ds.texture).map_or(true, |m| {
                                     let d = m.descriptor;
                                     let fmt = d.pixel_format;
-                                    let is_s8 = fmt == PixelFormat::Stencil8 as u16;
-                                    let has_st =
-                                        is_s8 || fmt == PixelFormat::Depth32FloatStencil8 as u16;
+                                    let has_st = format_has_stencil(fmt);
                                     let fmt_ok = fmt == PixelFormat::Depth32Float as u16
                                         || fmt == PixelFormat::Depth16Unorm as u16
                                         || has_st;
@@ -3955,11 +3949,7 @@ impl CommandPlan {
                                 validate_linear_att(ratt, 1)?;
                             }
                             let ds_stencil_clears = if pl.has_depth_stencil != 0
-                                && (pl.depth_stencil.pixel_format
-                                    == native_metal_schema::PixelFormat::Stencil8 as u16
-                                    || pl.depth_stencil.pixel_format
-                                        == native_metal_schema::PixelFormat::Depth32FloatStencil8
-                                            as u16
+                                && (format_has_stencil(pl.depth_stencil.pixel_format)
                                     || sep_stencil_att_pl.is_some())
                             {
                                 use native_metal_schema::attachment_flags;
@@ -4034,11 +4024,7 @@ impl CommandPlan {
                             }
                             if pl.has_depth_stencil != 0 {
                                 let ds_fmt = pl.depth_stencil.pixel_format;
-                                let ds_has_s = ds_fmt
-                                    == native_metal_schema::PixelFormat::Stencil8 as u16
-                                    || ds_fmt
-                                        == native_metal_schema::PixelFormat::Depth32FloatStencil8
-                                            as u16;
+                                let ds_has_s = format_has_stencil(ds_fmt);
                                 let ds_fmt_ok = ds_fmt
                                     == native_metal_schema::PixelFormat::Depth32Float as u16
                                     || ds_fmt
@@ -4076,10 +4062,7 @@ impl CommandPlan {
                             let is_s8_only = pl.depth_stencil.pixel_format
                                 == native_metal_schema::PixelFormat::Stencil8 as u16;
                             let has_s = sep_stencil_att_pl.is_none()
-                                && (is_s8_only
-                                    || pl.depth_stencil.pixel_format
-                                        == native_metal_schema::PixelFormat::Depth32FloatStencil8
-                                            as u16);
+                                && format_has_stencil(pl.depth_stencil.pixel_format);
                             let s_io = if has_s {
                                 use native_metal_schema::attachment_flags;
                                 let (s_load, s_store) = if (pl.depth_stencil.flags
@@ -6180,8 +6163,7 @@ impl CommandPlan {
                         || crate::layout::is_compressed_format(desc.pixel_format)
                         || desc.pixel_format == PixelFormat::Depth16Unorm as u16
                         || desc.pixel_format == PixelFormat::Depth32Float as u16
-                        || desc.pixel_format == PixelFormat::Stencil8 as u16
-                        || desc.pixel_format == PixelFormat::Depth32FloatStencil8 as u16
+                        || format_has_stencil(desc.pixel_format)
                     {
                         return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
                     }
@@ -7172,8 +7154,7 @@ fn eval_gmem_eligible_for_fusion(
             return None;
         }
         let is_s8_only = rdesc.pixel_format == PixelFormat::Stencil8 as u16;
-        let has_stencil =
-            is_s8_only || rdesc.pixel_format == PixelFormat::Depth32FloatStencil8 as u16;
+        let has_stencil = format_has_stencil(rdesc.pixel_format);
         let depth_needs_io = !is_s8_only
             && (matches!(ds.load_action, LoadAction::Load)
                 || matches!(ds.store_action, StoreAction::Store));
@@ -7405,9 +7386,7 @@ fn try_merge_gmem_pass_descs(
             let Ok(ds_managed) = registry.get_live(ds1.texture) else {
                 return None;
             };
-            if ds_managed.descriptor.pixel_format == PixelFormat::Stencil8 as u16
-                || ds_managed.descriptor.pixel_format == PixelFormat::Depth32FloatStencil8 as u16
-            {
+            if format_has_stencil(ds_managed.descriptor.pixel_format) {
                 use native_metal_schema::attachment_flags;
                 let (s_load1, s_store1) =
                     if (d1.stencil_flags & attachment_flags::HAS_STENCIL_ACTIONS) != 0 {
@@ -8674,6 +8653,101 @@ mod deferred_store_action_tests {
         let pl = extract_begin_pass_payload(&frozen.batch_bytes);
         assert_eq!(pl.colors[0].store_action, StoreAction::Store as u16);
         assert_eq!(pl.colors[0].flags & attachment_flags::HAS_RESOLVE_TARGET, 0);
+    }
+
+    #[test]
+    fn packed_d24s8_stencil_io_and_pass_fusion() {
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let chip = native_metal_schema::ADRENO830_CHIP_ID;
+        let fmt = PixelFormat::Depth24Stencil8;
+        let tiled = compute_tiled63_layout(64, 64, fmt as u16, 1, 1).unwrap();
+        let desc = make_tex_desc(
+            21,
+            ADRENO740_VA_START + 0x40_0000,
+            tiled.total_bo_bytes,
+            fmt,
+            ImageLayout::Tiled6_3,
+            64,
+            64,
+            tiled.pixel_pitch,
+        );
+        let ds = reg.register_resource(desc, None, None).unwrap();
+        let pass = |mode, load, store| RenderPassDescriptor {
+            color_attachments: Vec::new(),
+            depth_stencil_attachment: Some(RenderPassAttachment {
+                texture: ds,
+                resolve_texture: None,
+                load_action: LoadAction::DontCare,
+                store_action: StoreAction::DontCare,
+                clear_value: [0; 4],
+            }),
+            render_width: 64,
+            render_height: 64,
+            sample_count: 1,
+            render_mode: mode,
+            stencil_clear_value: 0x5a,
+            stencil_flags: attachment_flags::HAS_STENCIL_ACTIONS
+                | ((load as u32) << attachment_flags::STENCIL_LOAD_SHIFT)
+                | ((store as u32) << attachment_flags::STENCIL_STORE_SHIFT),
+        };
+        for mode in [RenderMode::Gmem, RenderMode::Sysmem] {
+            let mut plan = CommandPlan::new(
+                3,
+                BackendKind::XnuAdreno,
+                0,
+                batch_flags::RELEASE_NO_SAMPLING | batch_flags::ALLOW_GMEM_BINNING,
+            );
+            plan.set_chip_id(chip);
+            let rp = pass(mode, LoadAction::Clear, StoreAction::Store);
+            let flags = rp.stencil_flags;
+            plan.begin_render_pass_with_desc(rp, true).unwrap();
+            plan.end_render_pass().unwrap();
+            let frozen = plan
+                .freeze_to_batch(&reg, &mut CacheOwnershipTracker::default(), 1)
+                .unwrap();
+            let pl = extract_begin_pass_payload(&frozen.batch_bytes);
+            assert_eq!(pl.render_mode, mode as u32);
+            assert_eq!(pl.depth_stencil.pixel_format, fmt as u16);
+            assert_eq!(pl.depth_stencil.flags, flags);
+            assert_eq!(pl.stencil_clear_value, 0x5a);
+        }
+        // A packed store needs an entire tiled allocation, even when depth is discarded.
+        let safe = |desc: &NmResourceDescriptor| {
+            crate::layout::attachment_safe_for_fast_gmem_resolve_msaa(desc, 64, 64, 1, true)
+        };
+        assert!(safe(&desc));
+        let mut short = desc;
+        short.gpu_addr.size_bytes -= 1;
+        assert!(!safe(&short));
+        for layout in [ImageLayout::Linear, ImageLayout::Ubwc4] {
+            assert!(!safe(&NmResourceDescriptor {
+                layout: layout as u16,
+                ..desc
+            }));
+        }
+        // Only the packed stencil aspect carries data across this pass boundary.
+        let first = pass(RenderMode::Gmem, LoadAction::Clear, StoreAction::Store);
+        let next = pass(RenderMode::Gmem, LoadAction::Load, StoreAction::DontCare);
+        let merged = try_merge_gmem_pass_descs(&first, &next, false, false, &reg, chip, true, false)
+            .expect("stencil store -> load")
+            .0;
+        assert_eq!(
+            merged.stencil_flags,
+            pass(RenderMode::Gmem, LoadAction::Clear, StoreAction::DontCare).stencil_flags
+        );
+        assert_eq!(merged.stencil_clear_value, 0x5a);
+        // A second stencil clear cannot be folded away, even if depth would otherwise merge.
+        let mut reset = first.clone();
+        let mut source = first.clone();
+        source
+            .depth_stencil_attachment
+            .as_mut()
+            .unwrap()
+            .store_action = StoreAction::Store;
+        reset.depth_stencil_attachment.as_mut().unwrap().load_action = LoadAction::Load;
+        assert!(
+            try_merge_gmem_pass_descs(&source, &reset, false, false, &reg, chip, true, false).is_none()
+        );
     }
 
     #[test]

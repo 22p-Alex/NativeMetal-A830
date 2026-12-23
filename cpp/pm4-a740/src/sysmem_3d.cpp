@@ -889,7 +889,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         // fold into the depth plane) but ds_embedded_stencil (NM's separate-plane-in-BO layout) stays false.
         const bool ds_is_d24s8 = (ds.pixel_format == NM_FMT_DEPTH24_STENCIL8);
         ds_has_stencil = ds_embedded_stencil || ds_has_sep_stencil || ds_is_d24s8;
-        if (ds_has_sep_stencil && (!sep_stencil || ds_is_s8_only)) {
+        if (ds_has_sep_stencil && (!sep_stencil || ds_is_s8_only || ds_is_d24s8)) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
         if (ds_has_stencil) {
@@ -898,7 +898,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         // Contract 7 (#228.1 & #228.2 + Stage B Run #8):
         // - Linear Depth/Stencil (TILE6_LINEAR) is unsupported by A740 HW (Mesa fd6_layout.c:158,163;
         //   tu_cmd_buffer.cc:798; 1163/1163 TILE6_3 in golden captures).
-        // - Sysmem supports TILE6_3/UBWC4 D16/D32F and TILE6_3 STENCIL8 / DEPTH32_FLOAT_STENCIL8.
+        // - Sysmem supports TILE6_3/UBWC4 D16/D32F and TILE6_3 S8 / D24S8 / D32S8.
         // - A2D clear cannot write dst.samples > 1.
         if (ds.layout == NM_LAYOUT_LINEAR ||
             (ds.pixel_format != NM_FMT_DEPTH32_FLOAT &&
@@ -906,10 +906,10 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
              ds.pixel_format != NM_FMT_STENCIL8 &&
              ds.pixel_format != NM_FMT_DEPTH24_STENCIL8 &&
              ds.pixel_format != NM_FMT_DEPTH32_FLOAT_STENCIL8)) {
-            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
         }
-        if (ds_embedded_stencil && ds.layout == NM_LAYOUT_UBWC_4) {
-            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+        if ((ds_embedded_stencil || ds_is_d24s8) && ds.layout == NM_LAYOUT_UBWC_4) {
+            return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
         }
         const bool depth_clears = !ds_is_s8_only && (ds.load_action == NM_LOAD_ACTION_CLEAR);
         const bool stencil_clears = ds_has_stencil && (ds_s_load == NM_LOAD_ACTION_CLEAR);
