@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import hashlib
 import os
 import subprocess
 import sys
@@ -68,6 +69,21 @@ MESA_LIBS = (
     "src/util/libmesa_util_simd.a",
     "src/util/blake3/libblake3.a",
 )
+
+
+def compiler_tag(root: Path) -> str:
+    """Match the tag input order of tools/test-a830-compiler."""
+    files = [
+        root / "tools/a830-build-config",
+        *sorted(root.glob("patches/000[345]-*.patch")),
+        *sorted(root.glob("cpp/air-to-nir/src/*.cpp")),
+        root / "cpp/compiler-shim/src/compiler_shim.cpp",
+        *sorted(root.glob("cpp/air-to-nir/include/air_to_nir/*")),
+    ]
+    digest = hashlib.sha256()
+    for path in files:
+        digest.update(path.read_bytes())
+    return digest.hexdigest()[:12]
 
 
 def run(cmd: list[str], **kwargs) -> None:
@@ -160,6 +176,7 @@ def main() -> int:
             mesa_flags = [
                 "xcrun", "clang++", "-std=c++20", "-isysroot", sdk, "-O1", "-g", "-Wall", "-Wextra",
                 "-DHAVE_FUNC_ATTRIBUTE_PACKED=1", "-DNM_AIR_HAS_MESA=1", "-DNDEBUG",
+                "-DNM_MESA_UNIFIED_VAR_COPIES=1", f'-DNM_ICELAND_BUILD_TAG="{compiler_tag(repo_root)}"',
                 "-DUTIL_ARCH_LITTLE_ENDIAN=1", "-DUTIL_ARCH_BIG_ENDIAN=0",
                 "-DHAVE_PTHREAD=1", "-DHAVE_TIMESPEC_GET=1", "-DHAVE_STRUCT_TIMESPEC=1",
                 f"-I{air_dir / 'include'}", f"-I{air_dir / 'src'}",

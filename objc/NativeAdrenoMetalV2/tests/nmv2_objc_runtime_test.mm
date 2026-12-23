@@ -5835,9 +5835,10 @@ int main() {
         NMV2_RUN_TEST(test_r15_64b_bindless_local_arena_and_compute_bundle, dev);
         NMV2_RUN_TEST(test_occlusion_query_validation_dedup_batching_and_lazy_scratch, dev);
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
-        NMV2_RUN_TEST(test_r16_device_status_poll_restart_and_fault, dev);
         NMV2_RUN_TEST(test_wave_e1_command_queue_max_cb_backpressure, dev);
         NMV2_RUN_TEST(test_wave_e1_ycbcr_lazy_double_buffer_isolation, dev);
+        // Last on this shared device. A simulated fault invalidates its generation.
+        NMV2_RUN_TEST(test_r16_device_status_poll_restart_and_fault, dev);
     }
     if (!selectedTests) {
         fprintf(stderr, "FAIL: no test matched NMV2_OBJC_TEST_FILTER\n");
