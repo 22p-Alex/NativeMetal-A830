@@ -10,6 +10,7 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -7967,7 +7968,11 @@ void test_mesa_tu6_emit_flushes_barrier_and_gmem_epilogue_order() {
         lim.emit_ib1_preamble = false;
         lim.chip_id = chip_id;
 
-        // 1. GMEM pass epilogue: cleans -> CP_WAIT_MEM_WRITES -> WFI#1 -> invalidates -> WFI#2.
+        // FastSync issues the invalidates before the single wait. The opt-out
+        // path and the dedicated framebuffer-fetch barrier still drain twice.
+        const char *off = std::getenv("NATIVE_METAL_DISABLE_FAST_SYNC");
+        const bool fast = !off || !*off || *off == '0';
+        // 1. GMEM pass epilogue.
         {
             nm::pm4::IbWriter w(lim);
             assert(w.ensure_budget(128u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
@@ -7991,12 +7996,16 @@ void test_mesa_tu6_emit_flushes_barrier_and_gmem_epilogue_order() {
             assert(is_a750 ? (uche_cl >= 0 && uche_cl < wmw) : (uche_cl < 0));
             assert(wmw > ccu_cc && wmw > ccu_cd && wmw > res_cl);
             assert(wfi1 == wmw + 1);
-            assert(ccu_ic > wfi1 && ccu_id > wfi1 && uche_inv > wfi1);
-            assert(wfi2 > ccu_ic && wfi2 > ccu_id && wfi2 > uche_inv);
-            assert(wfi3 < 0 && "GMEM epilogue must use at most 2 WFIs (Mesa tu6_emit_flushes)");
+            if (fast) {
+                assert(ccu_ic > ccu_cc && ccu_id > ccu_cd && uche_inv > res_cl);
+                assert(ccu_ic < wmw && ccu_id < wmw && uche_inv < wmw && wfi2 < 0);
+            } else {
+                assert(ccu_ic > wfi1 && ccu_id > wfi1 && uche_inv > wfi1);
+                assert(wfi2 > ccu_ic && wfi2 > ccu_id && wfi2 > uche_inv && wfi3 < 0);
+            }
         }
 
-        // 2. Full barrier (flush + invalidate + clean_ccu): cleans -> WMW -> WFI#1 -> inv -> WFI#2.
+        // 2. Full barrier (flush + invalidate + clean_ccu).
         {
             nm::pm4::IbWriter w(lim);
             assert(w.ensure_budget(64u, 0u, 0u, NM_IB_SEG_CONTAINS_COMPUTE) == NM_EMIT_OK);
@@ -8010,7 +8019,11 @@ void test_mesa_tu6_emit_flushes_barrier_and_gmem_epilogue_order() {
             const int wfi2 = find_op(ops, CP_WAIT_FOR_IDLE, wfi1 + 1);
             const int wfi3 = find_op(ops, CP_WAIT_FOR_IDLE, wfi2 + 1);
             assert(wmw > 0 && wfi1 == wmw + 1);
-            assert(uche_inv > wfi1 && wfi2 > uche_inv && wfi3 < 0);
+            if (fast) {
+                assert(uche_inv > 0 && uche_inv < wmw && wfi2 < 0);
+            } else {
+                assert(uche_inv > wfi1 && wfi2 > uche_inv && wfi3 < 0);
+            }
         }
 
         // 3. FB-fetch barrier: cleans -> WMW -> WFI#1 -> inv -> WFI#2 (2 WFIs even on A750).
@@ -9026,13 +9039,21 @@ void test_nm04a_unaligned_gmem_preload_sds_and_no_reloc_tables(const char *rd_sd
             rp_ds.sample_count = 1;
             rp_ds.color_count = 0;
             rp_ds.has_depth_stencil = 1;
-            rp_ds.depth_stencil.va = ress[2].gpu_addr.va;
-            rp_ds.depth_stencil.size_bytes = 64u * 64u * 8u;
+            // The colour-only fixture above has a linear BGRA BO. A D32S8 pass needs
+            // a tiled allocation covering both planes, including stencil padding.
+            NmA740Tiled63Layout ds_layout{};
+            assert(nm_a740_compute_tiled63_layout(64, 64, NM_FMT_DEPTH32_FLOAT_STENCIL8, 1, 1, &ds_layout) == NM_EMIT_OK);
+            auto ds_ress = ress;
+            ds_ress[2] = make_res(3, NM_RES_TEXTURE_2D, ress[2].gpu_addr.va, ds_layout.total_bo_bytes, as_gen,
+                                  NM_FMT_DEPTH32_FLOAT_STENCIL8, 64, 64, ds_layout.pixel_pitch, NM_LAYOUT_TILED_6_3);
+            rp_ds.depth_stencil.va = ds_ress[2].gpu_addr.va;
+            rp_ds.depth_stencil.size_bytes = ds_layout.total_bo_bytes;
             rp_ds.depth_stencil.width = 64;
             rp_ds.depth_stencil.height = 64;
-            rp_ds.depth_stencil.stride_bytes = 64u * 4u;
+            rp_ds.depth_stencil.stride_bytes = ds_layout.pixel_pitch;
+            rp_ds.depth_stencil.array_pitch_bytes = ds_layout.layer_size;
             rp_ds.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT_STENCIL8;
-            rp_ds.depth_stencil.layout = NM_LAYOUT_LINEAR;
+            rp_ds.depth_stencil.layout = NM_LAYOUT_TILED_6_3;
             rp_ds.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
             rp_ds.depth_stencil.store_action = NM_STORE_ACTION_STORE;
 
@@ -9090,7 +9111,7 @@ void test_nm04a_unaligned_gmem_preload_sds_and_no_reloc_tables(const char *rd_sd
             ep.inline_args[0] = 1;
             cmds_ds.push_back(ep);
 
-            auto ds_bytes = build_batch(as_gen, cmds_ds, ress, {}, {}, pl_ds);
+            auto ds_bytes = build_batch(as_gen, cmds_ds, ds_ress, {}, {}, pl_ds);
             NmPm4EmitConfig cfg_ds{};
             cfg_ds.flags = NM_PM4_EMIT_FLAG_GMEM_IB2;
             NmPm4SegmentedResult res_ds{};
@@ -11070,34 +11091,31 @@ void test_ib1_close_clean_stencil_guard_and_unaligned_cs() {
         return ops;
     };
 
-    auto assert_a740_close_tail = [&](const uint32_t *words, uint32_t count) {
-        assert(count >= 10u);
-        const auto ops = decode_tail_ops(words + (count - 10u), 10u);
-        assert(ops.size() == 6u);
-        assert(ops[0].first == CP_EVENT_WRITE7 && ops[0].second == static_cast<uint32_t>(CCU_CLEAN_COLOR));
-        assert(ops[1].first == CP_EVENT_WRITE7 && ops[1].second == static_cast<uint32_t>(CCU_CLEAN_DEPTH));
-        assert(ops[2].first == CP_EVENT_WRITE7 && ops[2].second == static_cast<uint32_t>(CCU_RESOLVE_CLEAN));
-        assert(ops[3].first == CP_EVENT_WRITE7 && ops[3].second == static_cast<uint32_t>(CACHE_FLUSH7));
-        assert(ops[4].first == CP_WAIT_MEM_WRITES);
-        assert(ops[5].first == CP_WAIT_FOR_IDLE);
+    auto assert_compute_close_tail = [&](const uint32_t *words, uint32_t count, bool a750) {
+        // close_current_segment requests both clean and invalidate on A7xx. A pure
+        // compute dispatch dirties UCHE only under FastSync. In legacy mode the
+        // full CCU/resolve sequence is still required, including both invalidates.
+        const char *off = std::getenv("NATIVE_METAL_DISABLE_FAST_SYNC");
+        const bool fast = !off || !*off || *off == '0';
+        const uint32_t clean = a750 ? CACHE_CLEAN : CACHE_FLUSH7;
+        const uint32_t tail_size = fast ? 6u : 17u;
+        assert(count >= tail_size);
+        const auto ops = decode_tail_ops(words + count - tail_size, tail_size);
+        using Ops = std::vector<std::pair<uint32_t, uint32_t>>;
+        const Ops expected = fast ? Ops{
+            {CP_EVENT_WRITE7, clean}, {CP_EVENT_WRITE7, CACHE_INVALIDATE7},
+            {CP_WAIT_MEM_WRITES, 0}, {CP_WAIT_FOR_IDLE, 0},
+        } : Ops{
+            {CP_EVENT_WRITE7, CCU_CLEAN_COLOR}, {CP_EVENT_WRITE7, CCU_CLEAN_DEPTH},
+            {CP_EVENT_WRITE7, CCU_RESOLVE_CLEAN}, {CP_EVENT_WRITE7, clean},
+            {CP_WAIT_MEM_WRITES, 0}, {CP_WAIT_FOR_IDLE, 0},
+            {CP_EVENT_WRITE7, CCU_INVALIDATE_COLOR}, {CP_EVENT_WRITE7, CCU_INVALIDATE_DEPTH},
+            {CP_EVENT_WRITE7, CACHE_INVALIDATE7}, {CP_WAIT_FOR_IDLE, 0},
+        };
+        assert(ops == expected);
     };
 
-    auto assert_a750_close_tail = [&](const uint32_t *words, uint32_t count) {
-        assert(count >= 13u);
-        const auto ops = decode_tail_ops(words + (count - 13u), 13u);
-        assert(ops.size() == 8u);
-        assert(ops[0].first == CP_EVENT_WRITE7 && ops[0].second == static_cast<uint32_t>(CCU_CLEAN_COLOR));
-        assert(ops[1].first == CP_EVENT_WRITE7 && ops[1].second == static_cast<uint32_t>(CCU_CLEAN_DEPTH));
-        assert(ops[2].first == CP_EVENT_WRITE7 && ops[2].second == static_cast<uint32_t>(CCU_RESOLVE_CLEAN));
-        assert(ops[3].first == CP_EVENT_WRITE7 && ops[3].second == static_cast<uint32_t>(CACHE_CLEAN));
-        assert(ops[4].first == CP_WAIT_MEM_WRITES);
-        assert(ops[5].first == CP_WAIT_FOR_IDLE);
-        assert(ops[6].first == CP_EVENT_WRITE7 && ops[6].second == static_cast<uint32_t>(CACHE_INVALIDATE7));
-        assert(ops[7].first == CP_WAIT_FOR_IDLE);
-    };
-
-    // 1. Single-segment and auto-split IB1 segments emit full CCU+blit+UCHE clean on close (A740 & A750),
-    //    while IB2 scratch writers (emit_ib1_preamble = false) stay barrier-free.
+    // 1. Verify the close barrier on each IB1, and no post-barrier on IB2 scratch writers.
     {
         const uint64_t as_gen = 910;
         std::vector<NmResourceDescriptor> ress = {
@@ -11129,7 +11147,7 @@ void test_ib1_close_clean_stencil_guard_and_unaligned_cs() {
             assert(nm_pm4_a740_emit_batch(single_batch.data(), single_batch.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
             assert(res.segment_count == 1u);
             assert((res.segments[0].flags & NM_IB_SEG_HAS_POST_BARRIER) != 0u);
-            assert_a740_close_tail(res.words, res.segments[0].word_count);
+            assert_compute_close_tail(res.words, res.segments[0].word_count, false);
             nm_pm4_a740_result_free(&res);
         }
         // Single-segment A750
@@ -11139,10 +11157,10 @@ void test_ib1_close_clean_stencil_guard_and_unaligned_cs() {
             assert(nm_pm4_a740_emit_batch(single_batch.data(), single_batch.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
             assert(res.segment_count == 1u);
             assert((res.segments[0].flags & NM_IB_SEG_HAS_POST_BARRIER) != 0u);
-            assert_a750_close_tail(res.words, res.segments[0].word_count);
+            assert_compute_close_tail(res.words, res.segments[0].word_count, true);
             nm_pm4_a740_result_free(&res);
         }
-        // Auto-split multi-segment A740: EVERY segment ends with full close clean
+        // Auto-split multi-segment A740: EVERY segment ends with a close barrier
         {
             std::vector<NmCommandRecord> cmds = {bind};
             for (int k = 0; k < 10; ++k) cmds.push_back(disp);
@@ -11153,7 +11171,7 @@ void test_ib1_close_clean_stencil_guard_and_unaligned_cs() {
             assert(res.segment_count >= 2u);
             for (uint32_t s = 0; s < res.segment_count; ++s) {
                 assert((res.segments[s].flags & NM_IB_SEG_HAS_POST_BARRIER) != 0u);
-                assert_a740_close_tail(res.words + res.segments[s].word_offset, res.segments[s].word_count);
+                assert_compute_close_tail(res.words + res.segments[s].word_offset, res.segments[s].word_count, false);
             }
             nm_pm4_a740_result_free(&res);
         }
