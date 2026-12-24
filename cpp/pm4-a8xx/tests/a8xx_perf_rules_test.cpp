@@ -1754,7 +1754,7 @@ void test_sysmem_first(uint32_t sf_mode) {
     }
 }
 
-void test_a830_vsc_binning_correctness() {
+void test_a830_vsc_binning_correctness(bool expect_vsc) {
     constexpr uint32_t kA830 = NM_ADRENO830_CHIP_ID;
     constexpr uint64_t kSdsVa = 0x0000000118200000ULL;
     constexpr uint64_t kVscVa = 0x000000011A000000ULL;
@@ -1839,6 +1839,13 @@ void test_a830_vsc_binning_correctness() {
         } else {
             i += 1u;
         }
+    }
+    if (!expect_vsc) {
+        CHECK(bin_start_idx == SIZE_MAX && bin_end_idx == SIZE_MAX && last_bin_data5_idx == SIZE_MAX,
+              "A830 HW VSC should be OFF by default (start=%zu end=%zu bin_data5=%zu)", bin_start_idx, bin_end_idx,
+              last_bin_data5_idx);
+        std::printf("PASS: A830 Gen8 HW VSC is OFF by default\n");
+        return;
     }
     CHECK(bin_start_idx != SIZE_MAX && bin_end_idx != SIZE_MAX && last_bin_data5_idx != SIZE_MAX,
           "A830 VSC pass missing binning markers (start=%zu end=%zu bin_data5=%zu)", bin_start_idx, bin_end_idx,
@@ -1964,20 +1971,227 @@ void test_a830_vsc_binning_correctness() {
     std::printf("PASS: A830 Gen8 HW VSC binning isolation, CACHE_CLEAN+WAIT_MEM_WRITES, and epilogue restore\n");
 }
 
+void test_gen8_bindless_invalidation() {
+    constexpr uint32_t kA830 = NM_ADRENO830_CHIP_ID;
+    constexpr uint32_t kRegSpUpdateCntlA8xx = 0xab1fu;
+    constexpr uint32_t kRegSpGfxBindlessInv = 0xab08u;
+    constexpr uint32_t kRegSpCsBindlessInv = 0xa9c0u;
+    constexpr uint64_t kBl0Va = 0x000000011B000000ULL;
+    constexpr uint64_t kBl1Va = 0x000000011B010000ULL;
+    constexpr uint64_t kBl2Va = 0x000000011B020000ULL;
+    constexpr uint64_t kCsVa = 0x0000000118300000ULL;
+
+    // 1. Graphics bindless invalidation across 2 draws with slot updates.
+    {
+        Pipe p = blend_pipe();
+        const uint32_t w = 256u, h = 256u, stride = w * 4u;
+        std::vector<NmResourceDescriptor> ress = {
+            make_res(1, NM_RES_TEXTURE_2D, kColorVa, static_cast<uint64_t>(stride) * h, NM_FMT_BGRA8_UNORM, w, h, stride),
+            make_res(2, NM_RES_SHADER_BINARY, kVsVa, 4096),
+            make_res(3, NM_RES_SHADER_BINARY, kFsVa, 4096),
+            make_res(4, NM_RES_BUFFER, kBl0Va, 4096),
+            make_res(5, NM_RES_BUFFER, kBl1Va, 4096),
+            make_res(6, NM_RES_BUFFER, kBl2Va, 4096),
+        };
+        std::vector<uint8_t> payload;
+        auto push = [&](const void *v, size_t n) -> uint32_t {
+            const uint32_t off = static_cast<uint32_t>(payload.size());
+            payload.resize(off + n);
+            std::memcpy(payload.data() + off, v, n);
+            return off;
+        };
+        NmRenderPassBeginPayload rp{};
+        rp.render_mode = NM_RENDER_MODE_SYSMEM;
+        rp.color_count = 1;
+        rp.sample_count = 1;
+        rp.colors[0].sample_count = 1;
+        rp.render_width = w;
+        rp.render_height = h;
+        rp.colors[0].va = kColorVa;
+        rp.colors[0].size_bytes = static_cast<uint64_t>(stride) * h;
+        rp.colors[0].width = w;
+        rp.colors[0].height = h;
+        rp.colors[0].stride_bytes = stride;
+        rp.colors[0].array_pitch_bytes = static_cast<uint64_t>(stride) * h;
+        rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+        rp.colors[0].layout = NM_LAYOUT_LINEAR;
+        rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+        const uint32_t rp_off = push(&rp, sizeof(rp));
+        const uint32_t pipe_off = push(&p.pl, sizeof(p.pl));
+        push(&p.mrt, sizeof(p.mrt));
+        push(&p.link, sizeof(p.link));
+        push(&p.ext2, sizeof(p.ext2));
+        const uint32_t pipe_bytes = static_cast<uint32_t>(payload.size()) - pipe_off;
+
+        std::vector<NmCommandRecord> cmds;
+        std::vector<NmRelocEntry> rels;
+        {
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_BEGIN_PASS;
+            c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            c.pass_id = 1;
+            c.resource_start = 0;
+            c.resource_count = 1;
+            c.payload_offset = rp_off;
+            c.payload_bytes = sizeof(rp);
+            c.inline_args[0] = 1;
+            c.inline_args[1] = 1;
+            cmds.push_back(c);
+            rels.push_back(NmRelocEntry{0, 0, 0, kColorVa, 2, 0});
+        }
+        {
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_BIND_RENDER_PIPELINE;
+            c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            c.pass_id = 1;
+            c.resource_start = 1;
+            c.resource_count = 2;
+            c.payload_offset = pipe_off;
+            c.payload_bytes = pipe_bytes;
+            const uint32_t ci = static_cast<uint32_t>(cmds.size());
+            cmds.push_back(c);
+            rels.push_back(NmRelocEntry{ci, 1, 0, kVsVa, 4, 0});
+            rels.push_back(NmRelocEntry{ci, 2, 0, kFsVa, 4, 0});
+        }
+        auto add_bl = [&](uint32_t slot, uint64_t va, uint32_t res_idx) {
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_SET_GRAPHICS_BINDLESS;
+            c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            c.pass_id = 1;
+            c.resource_start = res_idx;
+            c.resource_count = 1;
+            c.inline_args[0] = slot;
+            c.inline_args[1] = va;
+            const uint32_t ci = static_cast<uint32_t>(cmds.size());
+            cmds.push_back(c);
+            rels.push_back(NmRelocEntry{ci, res_idx, 0, va, 1, 0});
+        };
+        auto add_draw = [&]() {
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_DRAW_PRIMITIVES;
+            c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            c.pass_id = 1;
+            c.inline_args[0] = NM_PRIM_TRIANGLE_STRIP;
+            c.inline_args[1] = 0ULL | (4ULL << 32);
+            c.inline_args[2] = 1ULL;
+            cmds.push_back(c);
+        };
+        add_bl(0u, kBl0Va, 3u);
+        add_bl(1u, kBl1Va, 4u);
+        add_draw();
+        add_bl(1u, kBl2Va, 5u);
+        add_draw();
+        {
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_END_PASS;
+            c.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            c.pass_id = 1;
+            c.inline_args[0] = 1;
+            cmds.push_back(c);
+        }
+
+        const std::vector<uint8_t> batch = build_batch(cmds, ress, rels, payload);
+        NmPm4EmitConfig cfg = live_cfg(kA830);
+        NmPm4SegmentedResult res{};
+        const NmEmitStatus st = nm_pm4_a8xx_emit_batch_inprocess_borrowed(batch.data(), batch.size(), kAsGen, &cfg, &res);
+        CHECK(st == NM_EMIT_OK && res.word_count > 0u, "Gen8 gfx bindless emit failed rc=%d [%s]",
+              static_cast<int>(st), nm_pm4_a8xx_last_error_detail());
+        std::vector<uint32_t> all_words(res.words, res.words + res.word_count);
+        if (res.ib2_words && res.ib2_word_count > 0u) {
+            all_words.insert(all_words.end(), res.ib2_words, res.ib2_words + res.ib2_word_count);
+        }
+        nm_pm4_a8xx_release_borrowed();
+
+        unsigned gfx_inv_ones = 0u, cs_inv_ones = 0u, zero_sp_upd = 0u;
+        for (const auto &[reg, val] : reg_writes(all_words)) {
+            if (reg == kRegSpGfxBindlessInv && val == 1u) ++gfx_inv_ones;
+            if (reg == kRegSpCsBindlessInv && val == 1u) ++cs_inv_ones;
+            if (reg == kRegSpUpdateCntlA8xx && val == 0u) ++zero_sp_upd;
+        }
+        CHECK(gfx_inv_ones >= 3u && cs_inv_ones >= 1u && zero_sp_upd == 0u,
+              "Gen8 gfx bindless invalidation mismatch (gfx_inv=%u cs_inv=%u zero_sp_upd=%u)",
+              gfx_inv_ones, cs_inv_ones, zero_sp_upd);
+    }
+
+    // 2. Compute bindless invalidation on NM_CMD_DISPATCH_COMPUTE.
+    {
+        std::vector<NmResourceDescriptor> ress = {
+            make_res(1, NM_RES_SHADER_BINARY, kCsVa, 4096),
+            make_res(2, NM_RES_BUFFER, kBl0Va, 4096),
+        };
+        std::vector<NmCommandRecord> cmds;
+        std::vector<NmRelocEntry> rels;
+        {
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_BIND_COMPUTE_PIPELINE;
+            c.resource_start = 0;
+            c.resource_count = 1;
+            c.inline_args[0] = kCsVa;
+            c.inline_args[1] = 8;
+            c.inline_args[2] = 8;
+            c.inline_args[3] = 0;
+            c.inline_args[4] = 2;
+            cmds.push_back(c);
+            rels.push_back(NmRelocEntry{0, 0, 0, kCsVa, 4, 0});
+        }
+        {
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_DISPATCH_COMPUTE;
+            c.resource_start = 1;
+            c.resource_count = 1;
+            c.inline_args[0] = 1ULL | (1ULL << 32);
+            c.inline_args[1] = 1ULL;
+            c.inline_args[2] = 1ULL | (1ULL << 32);
+            c.inline_args[3] = 1ULL;
+            c.inline_args[4] = kBl0Va;
+            cmds.push_back(c);
+            rels.push_back(NmRelocEntry{1, 1, 0, kBl0Va, 1, 0});
+        }
+        const std::vector<uint8_t> batch = build_batch(cmds, ress, rels, {});
+        NmPm4EmitConfig cfg = live_cfg(kA830);
+        NmPm4SegmentedResult res{};
+        const NmEmitStatus st = nm_pm4_a8xx_emit_batch_inprocess_borrowed(batch.data(), batch.size(), kAsGen, &cfg, &res);
+        CHECK(st == NM_EMIT_OK && res.word_count > 0u, "Gen8 cs bindless emit failed rc=%d [%s]",
+              static_cast<int>(st), nm_pm4_a8xx_last_error_detail());
+        std::vector<uint32_t> ib1(res.words, res.words + res.word_count);
+        nm_pm4_a8xx_release_borrowed();
+
+        unsigned cs_inv_ones = 0u, zero_sp_upd = 0u;
+        for (const auto &[reg, val] : reg_writes(ib1)) {
+            if (reg == kRegSpCsBindlessInv && val == 1u) ++cs_inv_ones;
+            if (reg == kRegSpUpdateCntlA8xx && val == 0u) ++zero_sp_upd;
+        }
+        CHECK(cs_inv_ones >= 2u && zero_sp_upd == 0u,
+              "Gen8 cs bindless invalidation mismatch (cs_inv=%u zero_sp_upd=%u)", cs_inv_ones, zero_sp_upd);
+    }
+    std::printf("PASS: Gen8 SP_GFX_BINDLESS_INVALIDATE (0xab08) and SP_CS_BINDLESS_INVALIDATE (0xa9c0)\n");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
     static const char *const kModes[] = {"on",       "off",          "comp-off",  "lrz-off", "clear-off", "clip-off",
                                          "fsync-on", "fsync-refused", "fsync-off", "fbd-off", "fbd-all",   "fbd-spm",
-                                         "first-off", "first-2"};
+                                         "first-off", "first-2",     "vsc-on"};
     bool known = false;
     for (const char *m : kModes) known = known || (argc >= 2 && std::strcmp(argv[1], m) == 0);
     if (argc < 2 || argc > 3 || !known) {
         std::fprintf(stderr,
                      "usage: %s on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|"
-                     "fbd-all|fbd-spm|first-off|first-2 [batch-dir]\n",
+                     "fbd-all|fbd-spm|first-off|first-2|vsc-on [batch-dir]\n",
                      argv[0]);
         return 2;
+    }
+    const bool vsc_on = std::strcmp(argv[1], "vsc-on") == 0;
+    if (vsc_on) {
+        test_a830_vsc_binning_correctness(true);
+        test_gen8_bindless_invalidation();
+        if (g_fail) {
+            std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
+            return 1;
+        }
+        return 0;
     }
     // iceland NMPERF (0041). first-off: the caller has set only NATIVE_METAL_A840_SYSMEM_FIRST=0 (every other test
     // as "on", the stream before 0041); first-2: only NATIVE_METAL_A840_SYSMEM_FIRST=2 (the pass-mode table and the
@@ -2018,7 +2232,8 @@ int main(int argc, char **argv) {
     test_stencil_state();
     test_packed_msaa_clear();
     test_msaa_depth_stencil_resolve();
-    test_a830_vsc_binning_correctness();
+    test_a830_vsc_binning_correctness(false);
+    test_gen8_bindless_invalidation();
     test_lrz((on || comp_off) && !lrz_off);
     test_clear_area(on || comp_off, (on || comp_off) && !clear_off);
     test_gmem_scissor_clip((on || comp_off) && !clip_off);

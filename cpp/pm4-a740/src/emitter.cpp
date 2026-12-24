@@ -298,14 +298,14 @@ bool hw_vsc_disabled() {
     return disabled;
 }
 
-// Gen8 HW VSC binning (iceland 0058): on by default; NM_A830_VSC=0 or NM_A840_VSC=0 turns it off.
+// Gen8 HW VSC binning is off by default; set NM_A830_VSC=1 or NM_A840_VSC=1 to opt in.
 bool a840_vsc_enabled() {
     static const bool enabled = []() {
         const char *e30 = std::getenv("NM_A830_VSC");
-        if (e30 && e30[0] == '0') return false;
+        if (e30 && e30[0] != '\0') return e30[0] != '0';
         const char *e40 = std::getenv("NM_A840_VSC");
-        if (e40 && e40[0] == '0') return false;
-        return true;
+        if (e40 && e40[0] != '\0') return e40[0] != '0';
+        return false;
     }();
     return enabled;
 }
@@ -5631,8 +5631,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     st = writer.emit_reg64(bl_desc, 0);
                     if (st != NM_EMIT_OK) return st;
 
-                    const auto upd = SP_UPDATE_CNTL(NM_PM4_CHIP, .cs_bindless = 0xFFu);
-                    st = writer.emit_reg32(upd);
+                    if constexpr (nm::kPm4Gen8) {
+                        st = writer.emit_reg32(A6XX_SP_CS_BINDLESS_INVALIDATE(1u));
+                    } else {
+                        st = writer.emit_reg32(SP_UPDATE_CNTL(NM_PM4_CHIP, .cs_bindless = 0xFFu));
+                    }
                     if (st != NM_EMIT_OK) return st;
                     writer.set_compute_bindless(0u, bindless_va, find_token_for_va(ci, bindless_va));
                 }
@@ -5871,7 +5874,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                            });
                     st = writer.emit_reg64(bl_desc, 0);
                     if (st != NM_EMIT_OK) return st;
-                    st = writer.emit_reg32(SP_UPDATE_CNTL(NM_PM4_CHIP, .cs_bindless = 0xFFu));
+                    if constexpr (nm::kPm4Gen8) {
+                        st = writer.emit_reg32(A6XX_SP_CS_BINDLESS_INVALIDATE(1u));
+                    } else {
+                        st = writer.emit_reg32(SP_UPDATE_CNTL(NM_PM4_CHIP, .cs_bindless = 0xFFu));
+                    }
                     if (st != NM_EMIT_OK) return st;
                     writer.set_compute_bindless(0u, bindless_va, find_token_for_va(ci, bindless_va));
                 }

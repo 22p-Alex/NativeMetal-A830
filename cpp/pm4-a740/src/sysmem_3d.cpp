@@ -16,20 +16,21 @@
 #include <vector>
 
 namespace {
-// Gen8 draws take USE_VISIBILITY when HW VSC is enabled (iceland 0058; NM_A830_VSC=0 or
-// NM_A840_VSC=0 restores IGNORE_VISIBILITY). Culling remains gated by CP_SET_VISIBILITY_OVERRIDE.
+// Gen8 HW VSC binning is off by default; set NM_A830_VSC=1 or NM_A840_VSC=1 to opt in.
 enum pc_di_vis_cull_mode draw_vis_cull() {
     if constexpr (!nm::kPm4Gen8) {
         return USE_VISIBILITY;
     } else {
-        static const bool vsc_off = []() {
+        static const bool vsc_on = []() {
+            const char *dis = std::getenv("NATIVE_METAL_DISABLE_HW_VSC");
+            if (dis && dis[0] != '\0' && dis[0] != '0') return false;
             const char *e30 = std::getenv("NM_A830_VSC");
-            if (e30 && e30[0] == '0') return true;
+            if (e30 && e30[0] != '\0') return e30[0] != '0';
             const char *e40 = std::getenv("NM_A840_VSC");
-            if (e40 && e40[0] == '0') return true;
+            if (e40 && e40[0] != '\0') return e40[0] != '0';
             return false;
         }();
-        return vsc_off ? IGNORE_VISIBILITY : USE_VISIBILITY;
+        return vsc_on ? USE_VISIBILITY : IGNORE_VISIBILITY;
     }
 }
 }  // namespace
@@ -4370,11 +4371,19 @@ NmEmitStatus emit_graphics_bindless(IbWriter &writer, uint32_t slot, uint64_t bi
     NmEmitStatus st = writer.emit_reg64(bl, 0);
     if (st != NM_EMIT_OK) return st;
     if (!emit_update_cntl) return NM_EMIT_OK;
-    return writer.emit_reg32(SP_UPDATE_CNTL(NM_PM4_CHIP, .gfx_bindless = 0xFFu));
+    if constexpr (nm::kPm4Gen8) {
+        return writer.emit_reg32(A6XX_SP_GFX_BINDLESS_INVALIDATE(1u));
+    } else {
+        return writer.emit_reg32(SP_UPDATE_CNTL(NM_PM4_CHIP, .gfx_bindless = 0xFFu));
+    }
 }
 
 NmEmitStatus emit_graphics_bindless_update(IbWriter &writer) {
-    return writer.emit_reg32(SP_UPDATE_CNTL(NM_PM4_CHIP, .gfx_bindless = 0xFFu));
+    if constexpr (nm::kPm4Gen8) {
+        return writer.emit_reg32(A6XX_SP_GFX_BINDLESS_INVALIDATE(1u));
+    } else {
+        return writer.emit_reg32(SP_UPDATE_CNTL(NM_PM4_CHIP, .gfx_bindless = 0xFFu));
+    }
 }
 
 NmEmitStatus emit_compute_bindless(IbWriter &writer, uint32_t slot, uint64_t bindless_va) {
@@ -4385,7 +4394,11 @@ NmEmitStatus emit_compute_bindless(IbWriter &writer, uint32_t slot, uint64_t bin
         slot, {.desc_size = BINDLESS_DESCRIPTOR_64B, .qword = bindless_va});
     NmEmitStatus st = writer.emit_reg64(bl, 0);
     if (st != NM_EMIT_OK) return st;
-    return writer.emit_reg32(SP_UPDATE_CNTL(NM_PM4_CHIP, .cs_bindless = 0xFFu));
+    if constexpr (nm::kPm4Gen8) {
+        return writer.emit_reg32(A6XX_SP_CS_BINDLESS_INVALIDATE(1u));
+    } else {
+        return writer.emit_reg32(SP_UPDATE_CNTL(NM_PM4_CHIP, .cs_bindless = 0xFFu));
+    }
 }
 
 NmEmitStatus emit_shader_ubo_state(IbWriter &writer, uint32_t stage, uint32_t ubo_idx,
