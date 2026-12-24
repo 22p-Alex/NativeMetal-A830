@@ -17,7 +17,7 @@ extern "C" {
 #define NM_AIR_CHIP_ADRENO_830      UINT32_C(0x44050000)
 #define NM_AIR_CHIP_ADRENO_830_KGSL UINT32_C(0x44050001)
 #define NM_AIR_CHIP_ADRENO_840      UINT32_C(0x44050a31) /* a8xx_gen2, Mesa 0xffff44050A31 */
-#define NM_AIR_CABI_VERSION         UINT32_C(5) /* v5: NmAirFuncConstValue 32-byte data[32] for 64-bit/bfloat FCs */
+#define NM_AIR_CABI_VERSION         UINT32_C(6) /* v6: vertex input numeric class in NmAirIoSlot (#110) */
 #define NM_AIR_MAX_SAMPLER_PREFETCH UINT32_C(4)
 #define NM_AIR_INVALID_REGID        UINT32_C(0xFC)
 
@@ -254,6 +254,7 @@ typedef struct NmAirIoSlot {
     uint32_t bary;               /* FS input: 1 if fetched varying via bary.f */
     uint32_t flat;               /* FS input: 1 if flat varying */
     uint32_t aliased_components; /* FS output: aliased component mask */
+    uint32_t float_input;        /* VS input: VFD must produce floating-point values */
     char     name[64];
 } NmAirIoSlot;
 

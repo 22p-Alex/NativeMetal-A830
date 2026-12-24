@@ -2191,7 +2191,8 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
                                              const NmRenderPipelineLinkageExtPayload *link_ext,
                                              const NmRenderPipelineExt2Payload *ext2,
                                              bool emit_immutable,
-                                             bool emit_dynamic) {
+                                             bool emit_dynamic,
+                                             bool binning_only = false) {
     // A740 SP_{VS,PS}_BASE requires 128-byte (icache block) alignment (`tu_shader.cc:1892`, #199.4).
     if (pl.vs_va == 0 || (pl.vs_va & 0x7Fu) != 0 || pl.fs_va == 0 || (pl.fs_va & 0x7Fu) != 0) {
         return NM_EMIT_ERR_INVALID_ALIGNMENT;
@@ -2478,7 +2479,7 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
     const auto sp_upd = SP_UPDATE_CNTL(
         NM_PM4_CHIP,
         .vs_state = true, .hs_state = true, .ds_state = true, .gs_state = true,
-        .fs_state = true, .gfx_uav = true,
+        .fs_state = !binning_only, .gfx_uav = true,
     );
 
     // ---- Vertex Shader (SP_VS_*) ----
@@ -2522,19 +2523,21 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
     const auto gs_cfg = A6XX_SP_GS_CONFIG(.enabled = false);
 
     // ---- Fragment Shader (SP_PS_*) ----
-    const auto ps_cntl0 = A6XX_SP_PS_CNTL_0(
-        .threadmode = MULTI,
-        .halfregfootprint = pl.fs_half_regs,
-        .fullregfootprint = pl.fs_full_regs,
-        .branchstack = pl.fs_branchstack,
-        .threadsize = ps_ts,
-        .varying = enable_varyings,
-        .lodpixmask = need_full_quad,
-        .inoutregoverlap = true,
-        .pixlodenable = need_pixlod,
-        .earlypreamble = (pl.fs_flags & 1u) != 0,
-        .mergedregs = true,
-    );
+    const auto ps_cntl0 = binning_only
+        ? A6XX_SP_PS_CNTL_0(.dword = 0u)
+        : A6XX_SP_PS_CNTL_0(
+              .threadmode = MULTI,
+              .halfregfootprint = pl.fs_half_regs,
+              .fullregfootprint = pl.fs_full_regs,
+              .branchstack = pl.fs_branchstack,
+              .threadsize = ps_ts,
+              .varying = enable_varyings,
+              .lodpixmask = need_full_quad,
+              .inoutregoverlap = true,
+              .pixlodenable = need_pixlod,
+              .earlypreamble = (pl.fs_flags & 1u) != 0,
+              .mergedregs = true,
+          );
     const auto ps_cntl1 = SP_PS_CNTL_1(
         NM_PM4_CHIP,
         .sysval_regs_count = eff_sysval_regs,
@@ -2552,17 +2555,21 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
             }
         }
     }
-    const auto ps_cfg = A6XX_SP_PS_CONFIG(
-        .bindless_tex = true,
-        .bindless_samp = true,
-        .bindless_uav = true,
-        .bindless_ubo = true,
-        .enabled = true,
-        .ntex = ps_ntex,
-    );
+    const auto ps_cfg = binning_only
+        ? A6XX_SP_PS_CONFIG(.enabled = false)
+        : A6XX_SP_PS_CONFIG(
+              .bindless_tex = true,
+              .bindless_samp = true,
+              .bindless_uav = true,
+              .bindless_ubo = true,
+              .enabled = true,
+              .ntex = ps_ntex,
+          );
     const uint32_t aligned_fs_cl = (pl.fs_constlen_vec4s + 3u) & ~3u;
     const uint32_t eff_fs_constlen = (aligned_fs_cl < 4u) ? 4u : aligned_fs_cl;
-    const auto ps_ccfg = SP_PS_CONST_CONFIG(NM_PM4_CHIP, .constlen = eff_fs_constlen, .enabled = true);
+    const auto ps_ccfg = binning_only
+        ? SP_PS_CONST_CONFIG(NM_PM4_CHIP, .constlen = 0u, .enabled = false)
+        : SP_PS_CONST_CONFIG(NM_PM4_CHIP, .constlen = eff_fs_constlen, .enabled = true);
     const auto ps_isz = A6XX_SP_PS_INSTR_SIZE(.sp_ps_instr_size = pl.fs_instrlen ? pl.fs_instrlen : 1u);
     const auto ps_pc = A6XX_SP_PS_PROGRAM_COUNTER_OFFSET(.sp_ps_program_counter_offset = 0);
     const auto ps_base = pack_A6XX_SP_PS_BASE({.qword = pl.fs_va});
@@ -2887,27 +2894,33 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
         st = writer.emit_context_reg_bunch(xs_vs_crb, sizeof(xs_vs_crb) / sizeof(xs_vs_crb[0]));
         if (st != NM_EMIT_OK) return st;
 
-        // 3. CRB #3: Exact Mesa Turnip tu6_emit_xs (FS) (tu_shader.cc:1899-1916).
-        const std::pair<uint32_t, uint32_t> xs_ps_crb[] = {
-            {ps_cntl0.reg, static_cast<uint32_t>(ps_cntl0.value)},
-            {ps_isz.reg, static_cast<uint32_t>(ps_isz.value)},
-            {ps_pc.reg, static_cast<uint32_t>(ps_pc.value)},
-            {ps_base.reg, static_cast<uint32_t>(ps_base.value & 0xFFFFFFFFu)},
-            {ps_base.reg + 1, static_cast<uint32_t>((ps_base.value >> 32) & 0xFFFFFFFFu)},
-            {ps_pvt_param.reg, static_cast<uint32_t>(ps_pvt_param.value)},
-            {ps_pvt_base.reg, static_cast<uint32_t>(ps_pvt_base.value & 0xFFFFFFFFu)},
-            {ps_pvt_base.reg + 1, static_cast<uint32_t>((ps_pvt_base.value >> 32) & 0xFFFFFFFFu)},
-            {ps_pvt_size.reg, static_cast<uint32_t>(ps_pvt_size.value)},
-            {ps_pvt_off.reg, static_cast<uint32_t>(ps_pvt_off.value)},
-            {ps_vgs.reg, static_cast<uint32_t>(ps_vgs.value)},
-        };
-        st = writer.emit_context_reg_bunch(xs_ps_crb, sizeof(xs_ps_crb) / sizeof(xs_ps_crb[0]));
-        if (st != NM_EMIT_OK) return st;
-        if constexpr (nm::kPm4Gen8) {
-            // gen8 RB copy of the FS LOD controls (Turnip tu6_emit_xs FS, CHIP >= A8XX).
-            st = writer.emit_reg32(RB_PS_CNTL(NM_PM4_CHIP, .pixlodenable = need_pixlod,
-                                              .lodpixmask = need_full_quad));
+        // 3. Exact Mesa Turnip tu6_emit_xs (FS) (tu_shader.cc:1899-1916); in BINNING_PASS keep FS
+        //    strictly disabled (SP_PS_CNTL_0=0) without emitting FS shader/MRT/interp state.
+        if (binning_only) {
+            st = writer.emit_reg32(ps_cntl0);
             if (st != NM_EMIT_OK) return st;
+        } else {
+            const std::pair<uint32_t, uint32_t> xs_ps_crb[] = {
+                {ps_cntl0.reg, static_cast<uint32_t>(ps_cntl0.value)},
+                {ps_isz.reg, static_cast<uint32_t>(ps_isz.value)},
+                {ps_pc.reg, static_cast<uint32_t>(ps_pc.value)},
+                {ps_base.reg, static_cast<uint32_t>(ps_base.value & 0xFFFFFFFFu)},
+                {ps_base.reg + 1, static_cast<uint32_t>((ps_base.value >> 32) & 0xFFFFFFFFu)},
+                {ps_pvt_param.reg, static_cast<uint32_t>(ps_pvt_param.value)},
+                {ps_pvt_base.reg, static_cast<uint32_t>(ps_pvt_base.value & 0xFFFFFFFFu)},
+                {ps_pvt_base.reg + 1, static_cast<uint32_t>((ps_pvt_base.value >> 32) & 0xFFFFFFFFu)},
+                {ps_pvt_size.reg, static_cast<uint32_t>(ps_pvt_size.value)},
+                {ps_pvt_off.reg, static_cast<uint32_t>(ps_pvt_off.value)},
+                {ps_vgs.reg, static_cast<uint32_t>(ps_vgs.value)},
+            };
+            st = writer.emit_context_reg_bunch(xs_ps_crb, sizeof(xs_ps_crb) / sizeof(xs_ps_crb[0]));
+            if (st != NM_EMIT_OK) return st;
+            if constexpr (nm::kPm4Gen8) {
+                // gen8 RB copy of the FS LOD controls (Turnip tu6_emit_xs FS, CHIP >= A8XX).
+                st = writer.emit_reg32(RB_PS_CNTL(NM_PM4_CHIP, .pixlodenable = need_pixlod,
+                                                  .lodpixmask = need_full_quad));
+                if (st != NM_EMIT_OK) return st;
+            }
         }
 
         // 4. CRB #4: Strictly CRB-proven VS/VPC linkage, sRGB twins, and SP_PS_MRT_REG[0..7]
@@ -2923,8 +2936,10 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
         vpc_crb[vpc_crb_n++] = {vpc_siv2.reg, static_cast<uint32_t>(vpc_siv2.value)};
         vpc_crb[vpc_crb_n++] = {gras_siv.reg, static_cast<uint32_t>(gras_siv.value)};
         vpc_crb[vpc_crb_n++] = {pc_vs.reg, static_cast<uint32_t>(pc_vs.value)};
-        vpc_crb[vpc_crb_n++] = {sp_srgb.reg, static_cast<uint32_t>(sp_srgb.value)};
-        vpc_crb[vpc_crb_n++] = {rb_srgb.reg, static_cast<uint32_t>(rb_srgb.value)};
+        if (!binning_only) {
+            vpc_crb[vpc_crb_n++] = {sp_srgb.reg, static_cast<uint32_t>(sp_srgb.value)};
+            vpc_crb[vpc_crb_n++] = {rb_srgb.reg, static_cast<uint32_t>(rb_srgb.value)};
+        }
         // Full VS -> VPC linkage (tu_pipeline.cc:910-935, P0-1): emit up to 16 SP_VS_OUTPUT_REG & 8 SP_VS_VPC_DEST_REG
         // so pipelines with >8 VS outputs never truncate trailing outputs (such as [[position]]).
         if (link_ext) {
@@ -2955,78 +2970,114 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
                 }
             }
         }
-        for (uint32_t i = 0; i < 8u; ++i) {
-            // Mesa fd6_view.cc:555-558 & tu_clear_blit.cc:2063-2066 (#240.1):
-            // SP_PS_MRT_REG must set .color_sint / .color_uint on pure integer MRTs.
-            const auto sp_mrt = A6XX_SP_PS_MRT_REG(
-                i,
-                .color_format = mrt_active[i] ? mrt_hw_fmt[i] : FMT6_NONE,
-                .color_sint = mrt_active[i] && is_pure_sint_format(mrts[i].pixel_format),
-                .color_uint = mrt_active[i] && is_pure_uint_format(mrts[i].pixel_format),
-            );
-            vpc_crb[vpc_crb_n++] = {sp_mrt.reg, static_cast<uint32_t>(sp_mrt.value)};
+        if (!binning_only) {
+            for (uint32_t i = 0; i < 8u; ++i) {
+                // Mesa fd6_view.cc:555-558 & tu_clear_blit.cc:2063-2066 (#240.1):
+                // SP_PS_MRT_REG must set .color_sint / .color_uint on pure integer MRTs.
+                const auto sp_mrt = A6XX_SP_PS_MRT_REG(
+                    i,
+                    .color_format = mrt_active[i] ? mrt_hw_fmt[i] : FMT6_NONE,
+                    .color_sint = mrt_active[i] && is_pure_sint_format(mrts[i].pixel_format),
+                    .color_uint = mrt_active[i] && is_pure_uint_format(mrts[i].pixel_format),
+                );
+                vpc_crb[vpc_crb_n++] = {sp_mrt.reg, static_cast<uint32_t>(sp_mrt.value)};
+            }
         }
         st = writer.emit_context_reg_bunch(vpc_crb, vpc_crb_n);
         if (st != NM_EMIT_OK) return st;
 
         // 5a. Immutable PKT4 pipeline registers (100% disjoint from all non-PSO dynamic writers).
-        const struct fd_reg_pair pipe_pkt4_imm[] = {
-            ps_cntl1,
-            ps_wave,
-            sp_blend,
-            sp_ps_mrt_cntl,
-            rb_ps_mrt_cntl,
-            sp_ps_out_mask,
+        if (binning_only) {
+            const struct fd_reg_pair pipe_pkt4_bin_imm[] = {
+                vpc_rast_stream,
+                vpc_rast_stream2,
+                vpc_stereo,
+                vpc_so,
+                pc_stereo,
+                vfd_stereo,
+                gras_pt_mm,
+                gras_pt_sz,
+                gras_lrz_ps_in,
+                gras_lrz_ps_sf,
+            };
+            for (const auto &r : pipe_pkt4_bin_imm) {
+                st = writer.emit_reg32(r);
+                if (st != NM_EMIT_OK) return st;
+            }
+        } else {
+            const struct fd_reg_pair pipe_pkt4_imm[] = {
+                ps_cntl1,
+                ps_wave,
+                sp_blend,
+                sp_ps_mrt_cntl,
+                rb_ps_mrt_cntl,
+                sp_ps_out_mask,
 #if !NM_PM4_GEN8
-            // iceland NMUP7 (0047): alias.rt is off on gen8 (0011), the A8XX static init already zeroes
-            // SP_PS_OUTPUT_CONST_CNTL / MASK, and f884d7e did not rewrite them per pipeline there.
-            sp_ps_out_const_cntl,
-            sp_ps_out_const_mask,
+                // iceland NMUP7 (0047): alias.rt is off on gen8 (0011), the A8XX static init already zeroes
+                // SP_PS_OUTPUT_CONST_CNTL / MASK, and f884d7e did not rewrite them per pipeline there.
+                sp_ps_out_const_cntl,
+                sp_ps_out_const_mask,
 #endif
-            rb_ps_out_mask,
-            sp_ps_out_cntl,
-            rb_ps_out_cntl,
-            sp_lb_limit,
-            vpc_ps,
-            vpc_rast_stream,
-            vpc_rast_stream2,
-            vpc_stereo,
-            vpc_so,
-            pc_stereo,
-            pc_ps,
-            vfd_stereo,
-            gras_pt_mm,
-            gras_pt_sz,
-            gras_interp,
-            rb_interp,
-            rb_ps_in,
-            rb_ps_sf,
-            gras_lrz_ps_in,
-            gras_lrz_ps_sf,
-            rb_blend,
-        };
-        for (const auto &r : pipe_pkt4_imm) {
-            st = writer.emit_reg32(r);
-            if (st != NM_EMIT_OK) return st;
+                rb_ps_out_mask,
+                sp_ps_out_cntl,
+                rb_ps_out_cntl,
+                sp_lb_limit,
+                vpc_ps,
+                vpc_rast_stream,
+                vpc_rast_stream2,
+                vpc_stereo,
+                vpc_so,
+                pc_stereo,
+                pc_ps,
+                vfd_stereo,
+                gras_pt_mm,
+                gras_pt_sz,
+                gras_interp,
+                rb_interp,
+                rb_ps_in,
+                rb_ps_sf,
+                gras_lrz_ps_in,
+                gras_lrz_ps_sf,
+                rb_blend,
+            };
+            for (const auto &r : pipe_pkt4_imm) {
+                st = writer.emit_reg32(r);
+                if (st != NM_EMIT_OK) return st;
+            }
         }
     }
 
     if (emit_dynamic) {
         // 5b. Inline-only dynamic/shared pipeline registers (written by set_fs_prefetch, set_depth_bias,
         //     set_vertex_buffers, fill_mode, or S8-only late-Z override — NEVER in deferred SDS).
-        const struct fd_reg_pair pipe_pkt4_dyn[] = {
-            sp_init_tex,
-            vpc_rast,
-            vpc_ps_rast,
-            pc_rast,
-            gras_su,
-            gras_cl,
-            rb_z_plane,
-            gras_z_plane,
-        };
-        for (const auto &r : pipe_pkt4_dyn) {
-            st = writer.emit_reg32(r);
-            if (st != NM_EMIT_OK) return st;
+        if (binning_only) {
+            const struct fd_reg_pair pipe_pkt4_bin_dyn[] = {
+                vpc_rast,
+                pc_rast,
+                gras_su,
+                gras_cl,
+                rb_z_plane,
+                gras_z_plane,
+            };
+            for (const auto &r : pipe_pkt4_bin_dyn) {
+                st = writer.emit_reg32(r);
+                if (st != NM_EMIT_OK) return st;
+            }
+        } else {
+            const struct fd_reg_pair pipe_pkt4_dyn[] = {
+                sp_init_tex,
+                vpc_rast,
+                vpc_ps_rast,
+                pc_rast,
+                gras_su,
+                gras_cl,
+                rb_z_plane,
+                gras_z_plane,
+            };
+            for (const auto &r : pipe_pkt4_dyn) {
+                st = writer.emit_reg32(r);
+                if (st != NM_EMIT_OK) return st;
+            }
         }
         if constexpr (nm::kPm4Gen8) {
             // gen8 rasterizer state beside VPC/PC_DGEN_RAST_CNTL and GRAS_SU_CNTL (Turnip
@@ -3052,15 +3103,17 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
         return NM_EMIT_OK;
     }
 
-    // Contiguous PKT4: SP_REG_PROG_ID_0..3 (0xa9c8..0xa9cb)
-    const uint32_t prog_ids[4] = {
-        static_cast<uint32_t>(prog0.value),
-        static_cast<uint32_t>(prog1.value),
-        static_cast<uint32_t>(prog2.value),
-        static_cast<uint32_t>(prog3.value),
-    };
-    st = writer.emit_pkt4(prog0.reg, prog_ids, 4);
-    if (st != NM_EMIT_OK) return st;
+    // Contiguous PKT4: SP_REG_PROG_ID_0..3 (0xa9c8..0xa9cb) — FS inputs only.
+    if (!binning_only) {
+        const uint32_t prog_ids[4] = {
+            static_cast<uint32_t>(prog0.value),
+            static_cast<uint32_t>(prog1.value),
+            static_cast<uint32_t>(prog2.value),
+            static_cast<uint32_t>(prog3.value),
+        };
+        st = writer.emit_pkt4(prog0.reg, prog_ids, 4);
+        if (st != NM_EMIT_OK) return st;
+    }
 
     // Contiguous PKT4: VFD_CNTL_0..6 (legacy full inline) OR VFD_CNTL_1..6 (immutable SDS only,
     // keeping VFD_CNTL_0 inline so set_vertex_buffers is never clobbered at draw time).
@@ -3079,6 +3132,9 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
         st = writer.emit_pkt4(vfd1.reg, vfd_cntls + 1, 6);
     }
     if (st != NM_EMIT_OK) return st;
+    if (binning_only) {
+        return NM_EMIT_OK;
+    }
 
     // Contiguous PKT4: SP_PS_OUTPUT_REG(0..7) (0xa98e..0xa995) + per-MRT RB_MRT_CONTROL/BLEND_CONTROL.
     // Always emit all 8 MRT slots (even on depth-only or single-MRT PSOs) so switching from Multi-MRT
@@ -3206,6 +3262,14 @@ NmEmitStatus emit_render_pipeline_state_dynamic(
     const NmRenderPipelineLinkageExtPayload *link_ext,
     const NmRenderPipelineExt2Payload *ext2) {
     return emit_render_pipeline_state_impl(writer, pl, mrt_ext, link_ext, ext2, false, true);
+}
+
+NmEmitStatus emit_render_pipeline_state_binning(
+    IbWriter &writer, const NmRenderPipelinePayload &pl,
+    const NmRenderPipelineMrtExtPayload *mrt_ext,
+    const NmRenderPipelineLinkageExtPayload *link_ext,
+    const NmRenderPipelineExt2Payload *ext2) {
+    return emit_render_pipeline_state_impl(writer, pl, mrt_ext, link_ext, ext2, true, true, true);
 }
 
 namespace {
@@ -3489,7 +3553,7 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
         const auto &a = pl.attrs[i];
         const uint32_t dst_reg = a.dst_regid & 0xFFu;
         const uint32_t shader_wrmask = (a.dst_regid >> 8u) & 0xFu;
-        if (a.buffer_index >= pl.binding_count || a.offset > 0xFFFu || (a.dst_regid & ~0xFFFu) != 0u) {
+        if (a.buffer_index >= pl.binding_count || a.offset > 0xFFFu || (a.dst_regid & ~(0xFFFu | NM_VTX_DST_FLOAT_INPUT)) != 0u) {
             return NM_EMIT_ERR_INVALID_ARGUMENT;
         }
         bool is_float = true;
@@ -3499,6 +3563,9 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
         if (hw_vfmt == FMT6_NONE) {
             return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
         }
+        // Integer storage may feed a floating-point AIR input (legacy GL).
+        // VFD FLOAT requests numeric conversion, while UINT/SINT retain signedness.
+        is_float = is_float || (a.dst_regid & NM_VTX_DST_FLOAT_INPUT) != 0u;
         const bool instanced = pl.bindings[a.buffer_index].step_function != 0;
         // Golden A740 Turnip sets VFD_FETCH_INSTR.UNK30 = 1 on 2,378/2,378 (100%) fetches
         // (Mesa tu_pipeline.cc:1985) and emits all VFD regs via PKT4 (never CRB).

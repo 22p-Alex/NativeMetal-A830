@@ -550,6 +550,11 @@ NmEmitStatus emit_render_pipeline_state_dynamic(
     const NmRenderPipelineMrtExtPayload *mrt_ext = nullptr,
     const NmRenderPipelineLinkageExtPayload *link_ext = nullptr,
     const NmRenderPipelineExt2Payload *ext2 = nullptr);
+NmEmitStatus emit_render_pipeline_state_binning(
+    IbWriter &writer, const NmRenderPipelinePayload &pl,
+    const NmRenderPipelineMrtExtPayload *mrt_ext = nullptr,
+    const NmRenderPipelineLinkageExtPayload *link_ext = nullptr,
+    const NmRenderPipelineExt2Payload *ext2 = nullptr);
 NmEmitStatus emit_viewport_scissor_state(IbWriter &writer, const NmViewportScissorPayload &pl);
 NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportScissorPayload *pls,
                                            uint32_t count, uint32_t max_rt_w = 0, uint32_t max_rt_h = 0);

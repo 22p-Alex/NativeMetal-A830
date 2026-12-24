@@ -2344,8 +2344,17 @@ NmEmitStatus emit_gmem_binning_pass_begin(IbWriter &writer,
     if (st != NM_EMIT_OK) return st;
 
     // 2. Configure BINNING_PASS bin size & full-framebuffer scissor (Mesa tu6_emit_bin_size<CHIP>,
-    //    iceland 0058): templated on NM_PM4_CHIP for Gen8 (A830/A840) and A7XX.
-    st = writer.emit_reg32(VPC_SO_OVERRIDE(NM_PM4_CHIP, .disable = false));
+    //    iceland 0058): keep VPC_SO_OVERRIDE disabled (non-XFB), drop stale draw-state groups, and
+    //    disable FS before VSC_BINNING_START so no rendering FS state executes in BINNING_PASS.
+    st = writer.emit_disable_all_draw_states();
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(VPC_SO_OVERRIDE(NM_PM4_CHIP, .disable = true));
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(SP_PS_CONST_CONFIG(NM_PM4_CHIP, .constlen = 0u, .enabled = false));
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(A6XX_SP_PS_CONFIG(.enabled = false));
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(A6XX_SP_PS_CNTL_0(.dword = 0u));
     if (st != NM_EMIT_OK) return st;
 
     const auto gras_bin = GRAS_SC_BIN_CNTL(
@@ -2457,6 +2466,8 @@ NmEmitStatus emit_gmem_binning_pass_end(IbWriter &writer, uint64_t vsc_bo_va, bo
     st = emit_event_write7(writer, VSC_BINNING_END);
     if (st != NM_EMIT_OK) return st;
     st = emit_event_write7(writer, CACHE_CLEAN);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
     if (st != NM_EMIT_OK) return st;
@@ -3171,21 +3182,23 @@ NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer) {
     NmEmitStatus st = writer.emit_a740_barrier(true, true, true);
     if (st != NM_EMIT_OK) return st;
 
-    // Reset software visibility override, IB2 skip, and VPC_SO_OVERRIDE before leaving GMEM pass.
-    const uint32_t vis_off = 0u;
-    st = writer.emit_pkt7(CP_SET_VISIBILITY_OVERRIDE, &vis_off, 1);
+    // Restore unconditional visibility (override=1), direct-render mode, IB2 skip=0, and
+    // VPC_SO_OVERRIDE(disable=true) before leaving a GMEM pass on both A7XX and Gen8.
+    const uint32_t vis_override_on = 1u;
+    const uint32_t zero_val = 0u;
+    st = writer.emit_pkt7(CP_SET_VISIBILITY_OVERRIDE, &vis_override_on, 1);
     if (st != NM_EMIT_OK) return st;
-    // iceland NMUP7 (0047): the IB2-skip and VPC_SO_OVERRIDE resets belong to upstream's A7XX HW VSC
-    // path (bd92010), which gen8 does not run; 0x9306 is VPC_PS_RAST_CNTL on the A8XX, not
-    // VPC_SO_OVERRIDE, so the A830 / A840 keep f884d7e's epilogue.
-    if constexpr (!nm::kPm4Gen8) {
-        st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_GLOBAL, &vis_off, 1);
-        if (st != NM_EMIT_OK) return st;
-        st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_LOCAL, &vis_off, 1);
-        if (st != NM_EMIT_OK) return st;
-        st = writer.emit_reg32(VPC_SO_OVERRIDE(A7XX, .disable = false));
-        if (st != NM_EMIT_OK) return st;
-    }
+    st = writer.emit_pkt7(CP_SET_MODE, &zero_val, 1);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_GLOBAL, &zero_val, 1);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_LOCAL, &zero_val, 1);
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(VPC_SO_OVERRIDE(NM_PM4_CHIP, .disable = true));
+    if (st != NM_EMIT_OK) return st;
+    const uint32_t m_direct = pack_marker(RM6_DIRECT_RENDER, false);
+    st = writer.emit_pkt7(CP_SET_MARKER, &m_direct, 1);
+    if (st != NM_EMIT_OK) return st;
 
     // 3. Restore canonical SYSMEM bin/window/CCU state so any subsequent Sysmem pass or A2D blit
     //    never inherits stale GMEM tile offsets or BINW/BINH.

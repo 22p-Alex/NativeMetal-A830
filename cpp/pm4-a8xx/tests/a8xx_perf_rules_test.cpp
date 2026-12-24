@@ -1754,6 +1754,216 @@ void test_sysmem_first(uint32_t sf_mode) {
     }
 }
 
+void test_a830_vsc_binning_correctness() {
+    constexpr uint32_t kA830 = NM_ADRENO830_CHIP_ID;
+    constexpr uint64_t kSdsVa = 0x0000000118200000ULL;
+    constexpr uint64_t kVscVa = 0x000000011A000000ULL;
+    constexpr uint32_t kSdsDwords = 64u;
+    constexpr uint32_t kRegVpcSoOverrideA8xx = 0x9305u;
+    constexpr uint32_t kRegSpPsCntl0 = 0xa980u;
+    constexpr uint32_t kRegSpPsConstCfg = 0xab03u;
+    constexpr uint32_t kRegSpPsCfg = 0xab04u;
+
+    // 4x MSAA GMEM multi-tile pass with Group-0 rendering SDS attached to BIND_RENDER_PIPELINE.
+    Pass p{NM_RENDER_MODE_GMEM, 1024, 768, 4, NM_LOAD_ACTION_CLEAR, false, true};
+    p.samples = 4;
+    std::vector<uint8_t> batch = make_batch(p, true);
+    // Patch BIND_RENDER_PIPELINE's inline_args[2..3] to attach Group-0 SDS.
+    NmCommandBatchHeader hdr{};
+    std::memcpy(&hdr, batch.data(), sizeof(hdr));
+    bool patched_sds = false;
+    for (uint32_t i = 0; i < hdr.command_count; ++i) {
+        const size_t off = hdr.commands_offset + static_cast<size_t>(i) * sizeof(NmCommandRecord);
+        NmCommandRecord rec{};
+        std::memcpy(&rec, batch.data() + off, sizeof(rec));
+        if (rec.opcode == NM_CMD_BIND_RENDER_PIPELINE) {
+            rec.inline_args[2] = kSdsVa;
+            rec.inline_args[3] = kSdsDwords;
+            std::memcpy(batch.data() + off, &rec, sizeof(rec));
+            patched_sds = true;
+            break;
+        }
+    }
+    CHECK(patched_sds, "VSC test: failed to patch BIND_RENDER_PIPELINE SDS");
+
+    NmPm4EmitConfig cfg = live_cfg(kA830);
+    cfg.vsc_bo_va = kVscVa;
+    cfg.vsc_bo_bytes = 8u << 20;
+    NmPm4SegmentedResult res{};
+    nm_pm4_a8xx_reset_pass_emit_stats();
+    const NmEmitStatus st = nm_pm4_a8xx_emit_batch_inprocess_borrowed(batch.data(), batch.size(), kAsGen, &cfg, &res);
+    CHECK(st == NM_EMIT_OK && res.word_count > 0u, "A830 VSC emit failed rc=%d [%s]", static_cast<int>(st),
+          nm_pm4_a8xx_last_error_detail());
+    std::vector<uint32_t> ib1(res.words, res.words + res.word_count);
+    std::vector<uint32_t> ib2;
+    if (res.ib2_words && res.ib2_word_count > 0u) {
+        ib2.assign(res.ib2_words, res.ib2_words + res.ib2_word_count);
+    }
+    std::vector<NmPm4Ib2Patch> patches;
+    if (res.ib2_patches && res.ib2_patch_count > 0u) {
+        patches.assign(res.ib2_patches, res.ib2_patches + res.ib2_patch_count);
+    }
+    nm_pm4_a8xx_release_borrowed();
+
+    // 1. Inspect IB1 packet sequence around VSC_BINNING_START, VSC_BINNING_END, and pass epilogue.
+    size_t bin_start_idx = SIZE_MAX, bin_end_idx = SIZE_MAX, last_bin_data5_idx = SIZE_MAX;
+    bool saw_disable_all_before_bin = false;
+    bool saw_vpc_so_disable_before_bin = false;
+    bool saw_ps_cfg_off_before_bin = false;
+    bool saw_ps_const_off_before_bin = false;
+    bool saw_ps_cntl0_zero_before_bin = false;
+    bool saw_cache_clean_wmw_after_bin_end = false;
+    uint32_t epilogue_vis_override = ~0u;
+    uint32_t epilogue_set_mode = ~0u;
+    uint32_t epilogue_skip_glob = ~0u;
+    uint32_t epilogue_skip_loc = ~0u;
+    uint32_t epilogue_vpc_so = ~0u;
+    uint32_t epilogue_marker = ~0u;
+
+    std::vector<size_t> pkt_offsets;
+    for (size_t i = 0; i < ib1.size();) {
+        pkt_offsets.push_back(i);
+        const uint32_t w = ib1[i];
+        if ((w >> 28) == 7u) {
+            const uint32_t cnt = w & 0x7FFFu;
+            const uint32_t opc = (w >> 16) & 0x7Fu;
+            if (opc == CP_EVENT_WRITE7 && cnt >= 1u && i + 1u < ib1.size()) {
+                const uint32_t ev = (ib1[i + 1u] & CP_EVENT_WRITE7_0_EVENT__MASK) >> CP_EVENT_WRITE7_0_EVENT__SHIFT;
+                if (ev == VSC_BINNING_START && bin_start_idx == SIZE_MAX) bin_start_idx = i;
+                if (ev == VSC_BINNING_END && bin_end_idx == SIZE_MAX) bin_end_idx = i;
+            }
+            if (opc == CP_SET_BIN_DATA5_OFFSET) last_bin_data5_idx = i;
+            i += 1u + cnt;
+        } else if ((w >> 28) == 4u) {
+            i += 1u + (w & 0x7Fu);
+        } else {
+            i += 1u;
+        }
+    }
+    CHECK(bin_start_idx != SIZE_MAX && bin_end_idx != SIZE_MAX && last_bin_data5_idx != SIZE_MAX,
+          "A830 VSC pass missing binning markers (start=%zu end=%zu bin_data5=%zu)", bin_start_idx, bin_end_idx,
+          last_bin_data5_idx);
+
+    for (size_t idx : pkt_offsets) {
+        const uint32_t w = ib1[idx];
+        if ((w >> 28) == 7u) {
+            const uint32_t cnt = w & 0x7FFFu;
+            const uint32_t opc = (w >> 16) & 0x7Fu;
+            if (idx < bin_start_idx && opc == CP_SET_DRAW_STATE && cnt >= 3u &&
+                (ib1[idx + 1u] & CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS) != 0u) {
+                saw_disable_all_before_bin = true;
+            }
+            if (idx > last_bin_data5_idx) {
+                if (opc == CP_SET_VISIBILITY_OVERRIDE && cnt >= 1u) epilogue_vis_override = ib1[idx + 1u];
+                if (opc == CP_SET_MODE && cnt >= 1u) epilogue_set_mode = ib1[idx + 1u];
+                if (opc == CP_SKIP_IB2_ENABLE_GLOBAL && cnt >= 1u) epilogue_skip_glob = ib1[idx + 1u];
+                if (opc == CP_SKIP_IB2_ENABLE_LOCAL && cnt >= 1u) epilogue_skip_loc = ib1[idx + 1u];
+                if (opc == CP_SET_MARKER && cnt >= 1u) epilogue_marker = ib1[idx + 1u] & 0xFu;
+            }
+        } else if ((w >> 28) == 4u) {
+            const uint32_t cnt = w & 0x7Fu;
+            const uint32_t base = (w >> 8) & 0x3FFFFu;
+            for (uint32_t k = 0; k < cnt && idx + 1u + k < ib1.size(); ++k) {
+                const uint32_t reg = base + k;
+                const uint32_t val = ib1[idx + 1u + k];
+                if (idx < bin_start_idx) {
+                    if (reg == kRegVpcSoOverrideA8xx && (val & 1u) != 0u) saw_vpc_so_disable_before_bin = true;
+                    if (reg == kRegSpPsCfg && val == 0u) saw_ps_cfg_off_before_bin = true;
+                    if (reg == kRegSpPsConstCfg && val == 0u) saw_ps_const_off_before_bin = true;
+                    if (reg == kRegSpPsCntl0 && val == 0u) saw_ps_cntl0_zero_before_bin = true;
+                }
+                if (idx > last_bin_data5_idx && reg == kRegVpcSoOverrideA8xx) {
+                    epilogue_vpc_so = val;
+                }
+            }
+        }
+    }
+    // Check CACHE_CLEAN -> CP_WAIT_MEM_WRITES -> CP_WAIT_FOR_IDLE -> CP_WAIT_FOR_ME right after VSC_BINNING_END.
+    if (bin_end_idx != SIZE_MAX) {
+        std::vector<uint32_t> tail_ib1(ib1.begin() + static_cast<ptrdiff_t>(bin_end_idx), ib1.end());
+        const std::vector<Op> ops = decode_pkt7(tail_ib1);
+        for (size_t i = 0; i + 3u < ops.size(); ++i) {
+            if (ops[i].opcode == CP_EVENT_WRITE7 && ops[i].event == CACHE_CLEAN &&
+                ops[i + 1u].opcode == CP_WAIT_MEM_WRITES && ops[i + 2u].opcode == CP_WAIT_FOR_IDLE &&
+                ops[i + 3u].opcode == CP_WAIT_FOR_ME) {
+                saw_cache_clean_wmw_after_bin_end = true;
+                break;
+            }
+        }
+    }
+    CHECK(saw_disable_all_before_bin && saw_vpc_so_disable_before_bin && saw_ps_cfg_off_before_bin &&
+              saw_ps_const_off_before_bin && saw_ps_cntl0_zero_before_bin,
+          "A830 VSC binning begin missing state isolation (ds=%d so=%d ps_cfg=%d ps_const=%d ps_cntl0=%d)",
+          saw_disable_all_before_bin, saw_vpc_so_disable_before_bin, saw_ps_cfg_off_before_bin,
+          saw_ps_const_off_before_bin, saw_ps_cntl0_zero_before_bin);
+    CHECK(saw_cache_clean_wmw_after_bin_end,
+          "A830 VSC binning end missing CACHE_CLEAN -> CP_WAIT_MEM_WRITES -> WFI -> WAIT_FOR_ME");
+    CHECK(epilogue_vis_override == 1u && epilogue_set_mode == 0u && epilogue_skip_glob == 0u &&
+              epilogue_skip_loc == 0u && (epilogue_vpc_so & 1u) == 1u &&
+              epilogue_marker == static_cast<uint32_t>(RM6_DIRECT_RENDER),
+          "A830 VSC pass epilogue mismatch (vis=%u mode=%u sg=%u sl=%u so=0x%x marker=%u)", epilogue_vis_override,
+          epilogue_set_mode, epilogue_skip_glob, epilogue_skip_loc, epilogue_vpc_so, epilogue_marker);
+
+    // 2. Inspect IB2: patch 0 is binning_body_batch (no Group-0 rendering SDS, FS disabled),
+    //    patch 1 is rendering body_batch (binds Group-0 rendering SDS).
+    CHECK(patches.size() >= 2u, "A830 VSC expected >=2 IB2 patches (binning + tiles), got %zu", patches.size());
+    if (patches.size() >= 2u) {
+        auto slice_ib2 = [&](const NmPm4Ib2Patch &pt) {
+            return std::vector<uint32_t>(ib2.begin() + pt.ib2_word_offset,
+                                         ib2.begin() + pt.ib2_word_offset + pt.ib2_word_count);
+        };
+        const std::vector<uint32_t> bin_ib2 = slice_ib2(patches[0]);
+        const std::vector<uint32_t> ren_ib2 = slice_ib2(patches[1]);
+        unsigned bin_sds_binds = 0u, bin_draws = 0u, ren_sds_binds = 0u, ren_draws = 0u;
+        for (size_t i = 0; i < bin_ib2.size();) {
+            const uint32_t w = bin_ib2[i];
+            if ((w >> 28) == 7u) {
+                const uint32_t cnt = w & 0x7FFFu;
+                const uint32_t opc = (w >> 16) & 0x7Fu;
+                if (opc == CP_SET_DRAW_STATE && cnt >= 3u &&
+                    (bin_ib2[i + 1u] & CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS) == 0u) {
+                    ++bin_sds_binds;
+                }
+                if (is_draw_op(opc)) ++bin_draws;
+                i += 1u + cnt;
+            } else if ((w >> 28) == 4u) {
+                i += 1u + (w & 0x7Fu);
+            } else {
+                i += 1u;
+            }
+        }
+        bool bin_ps_enabled = false;
+        for (const auto &[reg, val] : reg_writes(bin_ib2)) {
+            if (reg == kRegSpPsCfg && (val & A6XX_SP_PS_CONFIG_ENABLED) != 0u) bin_ps_enabled = true;
+            if (reg == kRegSpPsConstCfg && (val & A6XX_SP_PS_CONST_CONFIG_ENABLED) != 0u) bin_ps_enabled = true;
+            if (reg == kRegSpPsCntl0 && val != 0u) bin_ps_enabled = true;
+        }
+        for (size_t i = 0; i < ren_ib2.size();) {
+            const uint32_t w = ren_ib2[i];
+            if ((w >> 28) == 7u) {
+                const uint32_t cnt = w & 0x7FFFu;
+                const uint32_t opc = (w >> 16) & 0x7Fu;
+                if (opc == CP_SET_DRAW_STATE && cnt >= 3u &&
+                    (ren_ib2[i + 1u] & CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS) == 0u) {
+                    ++ren_sds_binds;
+                }
+                if (is_draw_op(opc)) ++ren_draws;
+                i += 1u + cnt;
+            } else if ((w >> 28) == 4u) {
+                i += 1u + (w & 0x7Fu);
+            } else {
+                i += 1u;
+            }
+        }
+        CHECK(bin_sds_binds == 0u && !bin_ps_enabled && bin_draws == 4u,
+              "A830 VSC binning IB2 violated isolation (sds_binds=%u ps_enabled=%d draws=%u)", bin_sds_binds,
+              bin_ps_enabled, bin_draws);
+        CHECK(ren_sds_binds >= 1u && ren_draws == 4u,
+              "A830 VSC rendering IB2 missing SDS or draws (sds_binds=%u draws=%u)", ren_sds_binds, ren_draws);
+    }
+    std::printf("PASS: A830 Gen8 HW VSC binning isolation, CACHE_CLEAN+WAIT_MEM_WRITES, and epilogue restore\n");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1808,6 +2018,7 @@ int main(int argc, char **argv) {
     test_stencil_state();
     test_packed_msaa_clear();
     test_msaa_depth_stencil_resolve();
+    test_a830_vsc_binning_correctness();
     test_lrz((on || comp_off) && !lrz_off);
     test_clear_area(on || comp_off, (on || comp_off) && !clear_off);
     test_gmem_scissor_clip((on || comp_off) && !clip_off);

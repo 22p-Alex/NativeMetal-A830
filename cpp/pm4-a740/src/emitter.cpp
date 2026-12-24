@@ -1451,8 +1451,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 const uint8_t *cur_pipe_ptr = batch_bytes + hdr.payload_offset + c.payload_offset;
                 if (pstate.last_pipe_valid &&
                     c.payload_bytes == pstate.last_pipe_len &&
-                    pstate.last_sds_va == sds_va &&
-                    pstate.last_sds_dwords == sds_dwords &&
+                    (pstate.binning_only ||
+                     (pstate.last_sds_va == sds_va && pstate.last_sds_dwords == sds_dwords)) &&
                     std::memcmp(cur_pipe_ptr, batch_bytes + hdr.payload_offset + pstate.last_pipe_off,
                                 c.payload_bytes) == 0) {
                     if (!record_only) {
@@ -1508,13 +1508,22 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                     const uint32_t fb_load_budget = (reads_fb && pstate.fb_tex_count > 0u) ? 12u : 0u;
                     const uint32_t oq_z_budget = (pstate.oq_slot_idx >= 0) ? 4u : 0u;
                     const uint32_t pipe_budget =
-                        ((sds_va != 0ULL && !mask_unbound) ? 64u : 404u) + fb_load_budget + oq_z_budget;
+                        ((!pstate.binning_only && sds_va != 0ULL && !mask_unbound) ? 64u : 404u) + fb_load_budget + oq_z_budget;
                     rs = dst_writer.ensure_budget(pipe_budget, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
                     if (rs != NM_EMIT_OK) return rs;
                     rs = attach_refs_for(idx);
                     if (rs != NM_EMIT_OK) return rs;
                 }
-                if (sds_va != 0ULL && !mask_unbound) {
+                if (pstate.binning_only) {
+                    if (pstate.last_sds_va != 0ULL) {
+                        rs = dst_writer.emit_disable_all_draw_states();
+                        if (rs != NM_EMIT_OK) return rs;
+                        pstate.last_sds_va = 0ULL;
+                        pstate.last_sds_dwords = 0u;
+                    }
+                    rs = emit_render_pipeline_state_binning(dst_writer, rp_pl, mrt_ext_ptr, link_ext_ptr, ext2_ptr);
+                    if (rs != NM_EMIT_OK) return rs;
+                } else if (sds_va != 0ULL && !mask_unbound) {
                     if (pstate.last_sds_va != sds_va || pstate.last_sds_dwords != sds_dwords) {
                         rs = dst_writer.emit_draw_state_group(0u, sds_va, sds_dwords);
                         if (rs != NM_EMIT_OK) return rs;
@@ -1562,7 +1571,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 }
                 // The SP_UPDATE_CNTL(.fs_state = 1) just written (inline in both the SDS and the
                 // full path) dropped any earlier SB6_FS_TEX load, so reload it after this bind.
-                if (reads_fb) {
+                if (reads_fb && !pstate.binning_only) {
                     if (pstate.fb_load_offsets != nullptr) {
                         pstate.fb_load_offsets->push_back(dst_writer.word_count());
                     } else if (pstate.fb_tex_count > 0u) {
@@ -4458,7 +4467,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             ? ((static_cast<uint64_t>(binning_body_batch.words.size()) + 15ULL) & ~15ULL)
                             : 0ULL;
                         const uint64_t vsc_overhead_dw = use_hw_vsc
-                            ? (160ULL + tile_reset_dwords(tile_reset_mask) + static_cast<uint64_t>(gmem_active_tiles) * 24ULL)
+                            ? (184ULL + tile_reset_dwords(tile_reset_mask) + static_cast<uint64_t>(gmem_active_tiles) * 24ULL)
                             : 0ULL;
                         const uint64_t hoisted_fence_dw =
                             (gmem_hoisted_wait_fence ? 24ULL : 0ULL) +
