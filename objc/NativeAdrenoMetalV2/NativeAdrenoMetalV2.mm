@@ -1005,7 +1005,7 @@ static inline BOOL nm_v2_volatile_backing_purge_enabled(uint32_t chip_id) {
 // (A830/A840, nm_chip_is_gen8) and =0 turns it off; on A7XX every feature stays off exactly
 // as before, whatever the variable says. Each variable is read once per process (-1 = unset),
 // following the 0052 volatile-purge pattern above.
-#define NM_V2_A840_FEATURE_ENV(NAME, VAR)                                                     \
+#define NM_V2_A840_FEATURE_ENV_IF(NAME, VAR, SUPPORTED)                                        \
     static inline int nm_v2_a840_##NAME##_env(void) {                                           \
         static const int sEnv = []() {                                                          \
             const char *e = getenv(VAR);                                                        \
@@ -1015,10 +1015,13 @@ static inline BOOL nm_v2_volatile_backing_purge_enabled(uint32_t chip_id) {
         return sEnv;                                                                            \
     }                                                                                           \
     static inline BOOL nm_v2_a840_##NAME##_enabled(uint32_t chip_id) {                          \
-        if (nm_chip_is_gen8(chip_id) == 0) return NO;                                           \
+        if (!(SUPPORTED)) return NO;                                                           \
         return nm_v2_a840_##NAME##_env() != 0 ? YES : NO;                                       \
     }
-NM_V2_A840_FEATURE_ENV(d24s8, "NM_A840_D24S8")
+#define NM_V2_A840_FEATURE_ENV(NAME, VAR) NM_V2_A840_FEATURE_ENV_IF(NAME, VAR, nm_chip_is_gen8(chip_id))
+// A830: packed D24S8 timed out at the fence even at 1x. Keep clients on S8/D32S8
+// until the packed path is validated on silicon. Neither A840 switch overrides this limit.
+NM_V2_A840_FEATURE_ENV_IF(d24s8, "NM_A840_D24S8", chip_id == NM_ADRENO840_CHIP_ID)
 NM_V2_A840_FEATURE_ENV(astc, "NM_A840_ASTC")
 NM_V2_A840_FEATURE_ENV(etc2, "NM_A840_ETC2")
 NM_V2_A840_FEATURE_ENV(xr10, "NM_A840_XR10")
@@ -1032,16 +1035,18 @@ NM_V2_A840_FEATURE_ENV(shared_ubwc_30, "NM_A830_SHARED_UBWC")
 static inline BOOL nm_v2_a840_shared_ubwc_enabled(uint32_t chip_id) {
     return nm_v2_a840_shared_ubwc_40_enabled(chip_id) && nm_v2_a840_shared_ubwc_30_enabled(chip_id);
 }
-// iceland NMF2 (Batch 2): same read-once pattern; the pm4 emitter reads NM_A840_MSAA8 too.
-NM_V2_A840_FEATURE_ENV(msaa8, "NM_A840_MSAA8")
+// A830 resource registration, render passes and AIR specialization support 1/2/4.
+// Keep the legacy A840 switch separate from those capabilities.
+NM_V2_A840_FEATURE_ENV_IF(msaa8, "NM_A840_MSAA8", chip_id == NM_ADRENO840_CHIP_ID)
 // iceland NMF3 (Batch 3): YUV answers, the working-set cap and the custom border colour, same
 // read-once pattern (on by default on gen8, =0 restores the answers/behaviour at 24f03b2).
 NM_V2_A840_FEATURE_ENV(yuv, "NM_A840_YUV")
 NM_V2_A840_FEATURE_ENV(workingset, "NM_A840_WORKINGSET")
 NM_V2_A840_FEATURE_ENV(border, "NM_A840_BORDER")
 #undef NM_V2_A840_FEATURE_ENV
+#undef NM_V2_A840_FEATURE_ENV_IF
 
-// iceland NMF2 (NM_A840_MSAA8): 1/2/4 always; 8 only on gen8 with the switch on and only for
+// iceland NMF2 (NM_A840_MSAA8): 1/2/4 always; 8 only on A840 with the switch on and only for
 // formats of at most 64bpp (Mesa tu_formats.cc:654-657: CHIP >= A7XX and blocksizebits <= 64;
 // NM keeps A7XX at 1/2/4 exactly as before).
 static inline BOOL nm_v2_a840_sample_count_allowed(uint32_t chip_id, uint16_t fmt, NSUInteger req) {
@@ -1162,15 +1167,13 @@ static inline BOOL nm_v2_disable_multi_draw(void) {
 }
 
 // R7 Fix 1: Opt-in NATIVE_METAL_SINGLE_SAMPLE=1 lowers 2x/4x MSAA backing/PSOs/passes to 1x.
-// Default NO on OPD2404 / Adreno 750 so native 2x/4x MSAA, heap MSAA layouts, and MSAA texture
+// Default NO on A7xx and A830 so native 2x/4x MSAA, heap MSAA layouts, and MSAA texture
 // copies preserve exact sample counts without single-sample lowering mismatches.
-// iceland NMUP7 (0053): bd92010 turned this default from on (f884d7e) to off on every chip. The A840 has
-// run with single-sample lowering on since f884d7e, so on gen8 it stays on when the variable is not set;
-// NATIVE_METAL_SINGLE_SAMPLE=0 turns it off there (real 2x/4x MSAA). Other chips keep upstream's opt-in.
-// Read on every call, as upstream does (the runtime test changes it between parts).
+// Only A840 retains its legacy default single-sample lowering when unset;
+// NATIVE_METAL_SINGLE_SAMPLE=0/1 overrides the default on every chip.
 static inline BOOL nm_v2_single_sample_enabled(uint32_t chip_id) {
     const char *env = getenv("NATIVE_METAL_SINGLE_SAMPLE");
-    if (env == nullptr || env[0] == '\0') return (nm_chip_is_gen8(chip_id) != 0) ? YES : NO;
+    if (env == nullptr || env[0] == '\0') return (chip_id == NM_ADRENO840_CHIP_ID) ? YES : NO;
     return (strcmp(env, "0") != 0) ? YES : NO;
 }
 static inline NSUInteger nm_v2_effective_sample_count(NSUInteger requested, uint32_t chip_id) {
@@ -15430,7 +15433,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
     const NSUInteger reqSampleCount = desc.sampleCount ? desc.sampleCount : 1;
     const NSUInteger sampleCount = nm_v2_effective_sample_count(reqSampleCount, nm_v2_device_chip_id(_device));
     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
-    // iceland NMF2 (NM_A840_MSAA8): 8 allowed on gen8 for <=64bpp formats (helper).
+    // iceland NMF2 (NM_A840_MSAA8): 8 allowed on A840 for <=64bpp formats (helper).
     if (fmt == NM_FMT_NONE || !nm_v2_a840_format_allowed(nm_v2_device_chip_id(_device), fmt) ||
         !nm_v2_a840_sample_count_allowed(nm_v2_device_chip_id(_device), fmt, reqSampleCount)) return nil;
     const NSUInteger mips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
@@ -33390,7 +33393,7 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
 - (BOOL)isHeadless { return NO; }
 - (BOOL)isRemovable { return NO; }
 - (BOOL)hasUnifiedMemory { return YES; }
-// Depth24Stencil8 (MTLPixelFormatDepth24Unorm_Stencil8): gen8 only, NM_A840_D24S8. The A840's
+// Depth24Stencil8 (MTLPixelFormatDepth24Unorm_Stencil8): A840 only, NM_A840_D24S8. The A840's
 // Turnip props carry has_z24uint_s8uint (a7xx_base, freedreno_devices.py:809 inherited at :1596-1604),
 // so the tu_image.cc:405-426 sampling caveat does not apply: stencil-aspect sampling through
 // FMT6_Z24_UINT_S8_UINT (NM_FMT_X24S8_UINT views) is UBWC-compatible and MSAA is allowed. The format
@@ -34009,7 +34012,7 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
 }
 
 - (BOOL)supportsTextureSampleCount:(NSUInteger)sampleCount {
-    // iceland NMF2 (NM_A840_MSAA8): device-level answer for 8 on gen8 with the switch on;
+    // iceland NMF2 (NM_A840_MSAA8): device-level answer for 8 on A840 with the switch on;
     // the <=64bpp format gate is enforced at texture creation (Mesa tu_formats.cc:654-657).
     return sampleCount == 1 || sampleCount == 2 || sampleCount == 4 ||
            (sampleCount == 8 && nm_v2_a840_msaa8_enabled(nm_v2_device_chip_id(self)));
@@ -34493,7 +34496,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     });
 
     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
-    // iceland NMF2 (NM_A840_MSAA8): format-dependent 8x gate (<=64bpp, gen8 + switch).
+    // iceland NMF2 (NM_A840_MSAA8): format-dependent 8x gate (<=64bpp, A840 + switch).
     if (fmt == NM_FMT_NONE || !nm_v2_a840_format_allowed(nm_v2_device_chip_id(self), fmt) ||
         !nm_v2_a840_sample_count_allowed(nm_v2_device_chip_id(self), fmt, reqSampleCount)) {
         nm_v2_log_nil_tex("newTextureWithDescriptor:", "unmapped_fmt", desc, fmt, 0);
@@ -35153,7 +35156,8 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         return nil;
     }
     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
-    if (fmt == NM_FMT_NONE || nm_v2_is_bc_format(fmt) != 0u) {
+    if (fmt == NM_FMT_NONE || nm_v2_is_bc_format(fmt) != 0u ||
+        !nm_v2_a840_format_allowed(nm_v2_device_chip_id(self), fmt)) {
         return nil;
     }
     const uint32_t bpp = nm_v2_bytes_per_pixel(fmt);
@@ -35427,7 +35431,8 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     // bounds BEFORE taking EITHER the all-direct fast path OR shadow path!
     const NSUInteger reqMips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
     const NSUInteger reqSlices = nm_v2_total_slices_for_desc(desc);
-    if (fmt == NM_FMT_NONE || desc.width > UINT32_MAX || desc.height > UINT32_MAX ||
+    if (fmt == NM_FMT_NONE || !nm_v2_a840_format_allowed(st->_devInfo.chip_id, fmt) ||
+        desc.width > UINT32_MAX || desc.height > UINT32_MAX ||
         desc.textureType != MTLTextureType2D ||
         reqMips > 1 || reqSlices > 1 || desc.depth > 1) {
         if (p0NeedsShadow || p1NeedsShadow) {
@@ -35807,7 +35812,8 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     const NSUInteger reqMips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
     const NSUInteger reqSlices = nm_v2_total_slices_for_desc(desc);
     size_t sliceLastRowBytes = bpr;
-    if (fmt == NM_FMT_NONE || bpp == 0 || desc.width > UINT32_MAX || desc.height > UINT32_MAX ||
+    if (fmt == NM_FMT_NONE || !nm_v2_a840_format_allowed(st->_devInfo.chip_id, fmt) ||
+        bpp == 0 || desc.width > UINT32_MAX || desc.height > UINT32_MAX ||
         desc.textureType != MTLTextureType2D ||
         reqMips > 1 || reqSlices > 1 || desc.depth > 1 ||
         !nm_v2_validate_iosurface_plane_rows(bpr, planeHeight, sliceAccessible, desc.width, desc.height,
@@ -36005,7 +36011,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     }
     const NSUInteger sampleCount = nm_v2_effective_sample_count(reqSampleCount, nm_v2_device_chip_id(self));
     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
-    if (fmt == NM_FMT_NONE ||
+    if (fmt == NM_FMT_NONE || !nm_v2_a840_format_allowed(nm_v2_device_chip_id(self), fmt) ||
         !nm_v2_a840_sample_count_allowed(nm_v2_device_chip_id(self), fmt, reqSampleCount))
         return MTLSizeAndAlign{ 0, 4096u };
     const NSUInteger mips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
@@ -38734,6 +38740,12 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
         if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"render pipeline descriptor is nil");
         return nil;
     }
+    if ((descriptor.depthAttachmentPixelFormat == MTLPixelFormatDepth24Unorm_Stencil8 ||
+         descriptor.stencilAttachmentPixelFormat == MTLPixelFormatDepth24Unorm_Stencil8) &&
+        !nm_v2_a840_d24s8_enabled(st->_devInfo.chip_id)) {
+        if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Depth24Unorm_Stencil8 is unavailable");
+        return nil;
+    }
     if (![descriptor.vertexFunction isKindOfClass:[NMV2Function class]]) {
         nm_v2_diag_logf("newRenderPipelineState -> nil (foreign vs class=%s)",
                         descriptor.vertexFunction ? class_getName(object_getClass(descriptor.vertexFunction)) : "nil");
@@ -39203,7 +39215,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     attFmts[8] = nm_v2_map_mtl_pixel_format((uint64_t)descriptor.depthAttachmentPixelFormat);
     attFmts[9] = nm_v2_map_mtl_pixel_format((uint64_t)descriptor.stencilAttachmentPixelFormat);
     const uint32_t reqSampleCount = descriptor.rasterSampleCount ? (uint32_t)descriptor.rasterSampleCount : 1u;
-    // iceland NMF2 (NM_A840_MSAA8): 8 requires gen8 + switch and every present attachment
+    // iceland NMF2 (NM_A840_MSAA8): 8 requires A840 + switch and every present attachment
     // format at <=64bpp (Mesa tu_formats.cc:654-657).
     BOOL sampleCountOk = (reqSampleCount == 1u || reqSampleCount == 2u || reqSampleCount == 4u);
     if (reqSampleCount == 8u && nm_v2_a840_msaa8_enabled(nm_v2_device_chip_id(self))) {
@@ -39219,7 +39231,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                         reqSampleCount, vsFn->_name.UTF8String ?: "", fsFn->_name.UTF8String ?: "");
         if (error) {
             *error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
-                                   @"MSAA rasterSampleCount only supports 1, 2, or 4 on Adreno 740");
+                                   @"MSAA rasterSampleCount is unsupported for this device or attachment format");
         }
         return nil;
     }

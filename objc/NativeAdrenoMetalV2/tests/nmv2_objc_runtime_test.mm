@@ -68,17 +68,14 @@ static bool nmv2_backing_purge_on(void) {
     if (e != nullptr && e[0] != '\0') return e[0] != '0';
     return nmv2_mock_is_gen8();
 }
-// iceland NMF1 (0054): gen8 answers Depth24Stencil8 (NM_A840_D24S8, built in; =0 turns it off); A7XX has none.
+// Only A840 can opt into these features. Neither switch can raise A830's limits.
 static bool nmv2_d24s8_expected(void) {
     const char *e = getenv("NM_A840_D24S8");
-    if (e != nullptr && e[0] == '0') return false;
-    return nmv2_mock_is_gen8();
+    return nmv2_mock_is_a840() && (!e || e[0] != '0');
 }
-// iceland NMF2: gen8 answers 8x MSAA (NM_A840_MSAA8, built in; =0 turns it off); A7XX has none.
 static bool nmv2_msaa8_expected(void) {
     const char *e = getenv("NM_A840_MSAA8");
-    if (e != nullptr && e[0] == '0') return false;
-    return nmv2_mock_is_gen8();
+    return nmv2_mock_is_a840() && (!e || e[0] != '0');
 }
 // iceland NMF3: gen8 answers YCbCr / extended YUV (NM_A840_YUV, built in; =0 off); A7XX keeps
 // the 24f03b2 answers (YCBCR NO, extended YES from upstream bd92010).
@@ -359,8 +356,7 @@ static void test_device_capability_answers(id<MTLDevice> dev) {
         return ((BOOL (*)(id, SEL))objc_msgSend)(dev, sel);
     };
 
-    // Adreno 740 has no packed D24S8 (clients fall back to Depth32Float_Stencil8); Gen8 answers it
-    // (iceland NMF1, NM_A840_D24S8 built in, =0 off).
+    // Both public and SPI queries must let A830 clients choose D32S8.
     const BOOL d24s8 = nmv2_d24s8_expected() ? YES : NO;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -3075,6 +3071,45 @@ static void test_r5_unload_shader_caches_and_iosurface_lru(id<MTLDevice> dev) {
     printf("PASS: test_r5_unload_shader_caches_and_iosurface_lru\n");
 }
 
+static void test_a830_attachment_limits(id<MTLDevice> dev) {
+    if (!nmv2_mock_is_a830()) return;
+    SEL sampleQuery = sel_registerName("supportsSampleCount:");
+    assert([dev respondsToSelector:sampleQuery]);
+    assert(![dev supportsTextureSampleCount:8]);
+    assert(!((BOOL (*)(id, SEL, NSUInteger))objc_msgSend)(dev, sampleQuery, 8));
+    id<MTLFunction> vs = make_synthetic_ir3_function(dev, @"limits_vs", MTLFunctionTypeVertex);
+    assert(vs != nil);
+    auto check = [&](MTLPixelFormat format, NSUInteger samples, bool accept) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+            width:64 height:64 mipmapped:NO];
+        td.textureType = samples > 1 ? MTLTextureType2DMultisample : MTLTextureType2D;
+        td.sampleCount = samples;
+        td.storageMode = MTLStorageModePrivate;
+        td.usage = MTLTextureUsageRenderTarget;
+        assert(([dev heapTextureSizeAndAlignWithDescriptor:td].size != 0) == accept);
+        assert(([dev newTextureWithDescriptor:td] != nil) == accept);
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = vs;
+        pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        pd.rasterSampleCount = samples;
+        if (format != MTLPixelFormatRGBA8Unorm) {
+            pd.stencilAttachmentPixelFormat = format;
+            if (format != MTLPixelFormatStencil8) pd.depthAttachmentPixelFormat = format;
+        }
+        NSError *error = nil;
+        assert(([dev newRenderPipelineStateWithDescriptor:pd error:&error] != nil) == accept);
+        assert((error == nil) == accept);
+    };
+    for (NSUInteger n : {1u, 2u, 4u}) {
+        check(MTLPixelFormatRGBA8Unorm, n, true);
+        check(MTLPixelFormatStencil8, n, true);
+        check(MTLPixelFormatDepth32Float_Stencil8, n, true);
+        check(MTLPixelFormatDepth24Unorm_Stencil8, n, false);
+    }
+    check(MTLPixelFormatRGBA8Unorm, 8, false);
+    printf("PASS: A830 attachment support agrees with heap, texture and pipeline creation\n");
+}
+
 static void test_r7_single_sample_and_staging_pool(id<MTLDevice> dev) {
     const char *origEnv = getenv("NATIVE_METAL_SINGLE_SAMPLE");
     std::string savedEnv = origEnv ? std::string(origEnv) : std::string();
@@ -3087,15 +3122,13 @@ static void test_r7_single_sample_and_staging_pool(id<MTLDevice> dev) {
     id<MTLCommandQueue> q = [dev newCommandQueue];
     assert(q != nil);
 
-    // --- Part A: NATIVE_METAL_SINGLE_SAMPLE=1 (default) ---
-    // iceland NMUP7 (0053): the default since bd92010 is off; gen8 keeps f884d7e's built-in
-    // lowering, so each Gen8 run checks the default and other chips check the switch set to 1.
-    if (nmv2_mock_is_gen8()) unsetenv("NATIVE_METAL_SINGLE_SAMPLE");
+    // --- Part A: NATIVE_METAL_SINGLE_SAMPLE=1 (default on A840, opt-in on A7xx/A830) ---
+    if (nmv2_mock_is_a840()) unsetenv("NATIVE_METAL_SINGLE_SAMPLE");
     else setenv("NATIVE_METAL_SINGLE_SAMPLE", "1", 1);
     assert([dev supportsTextureSampleCount:1]);
     assert([dev supportsTextureSampleCount:2]);
     assert([dev supportsTextureSampleCount:4]);
-    // iceland NMF2: 8x on gen8 with NM_A840_MSAA8 (built in); A7XX (and gen8 with =0) says no.
+    // Only A840 keeps its legacy 8x switch.
     assert([dev supportsTextureSampleCount:8] == nmv2_msaa8_expected());
 
     MTLTextureDescriptor *msDesc = [[MTLTextureDescriptor alloc] init];
@@ -3283,8 +3316,9 @@ static void test_r7_single_sample_and_staging_pool(id<MTLDevice> dev) {
         }
     }
 
-    // --- Part B: NATIVE_METAL_SINGLE_SAMPLE=0 preserves real 4x MSAA path ---
-    setenv("NATIVE_METAL_SINGLE_SAMPLE", "0", 1);
+    // --- Part B: real 4x MSAA path (default on A7xx/A830, NATIVE_METAL_SINGLE_SAMPLE=0 on A840) ---
+    if (nmv2_mock_is_a840()) setenv("NATIVE_METAL_SINGLE_SAMPLE", "0", 1);
+    else unsetenv("NATIVE_METAL_SINGLE_SAMPLE");
     id<MTLTexture> trueMsTex = [dev newTextureWithDescriptor:msDesc];
     assert(trueMsTex != nil);
     assert(trueMsTex.sampleCount == 4);
@@ -5790,6 +5824,7 @@ int main() {
         NMV2_RUN_TEST(test_windowserver_linear_textures_all_geometries, dev);
         NMV2_RUN_TEST(test_protocol_selector_coverage, dev);
         NMV2_RUN_TEST(test_device_capability_answers, dev);
+        NMV2_RUN_TEST(test_a830_attachment_limits, dev);
         NMV2_RUN_TEST(test_residency_set_roundtrip, dev);
         NMV2_RUN_TEST(test_protocol_fallback_scalar_only);
         NMV2_RUN_TEST(test_unified_log_errors_and_unsupported_notes_once, dev);
