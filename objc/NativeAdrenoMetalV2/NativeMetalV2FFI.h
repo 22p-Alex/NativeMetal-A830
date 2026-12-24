@@ -421,7 +421,11 @@ int32_t nm_v2_batch_set_color_store_action(NmV2CommandBatch *batch, uint32_t col
                                            uint32_t store_action,
                                            const NmV2RenderAttachmentDesc *resolve_desc);
 int32_t nm_v2_batch_set_depth_store_action(NmV2CommandBatch *batch, uint32_t store_action);
+int32_t nm_v2_batch_set_depth_store_action_ex(NmV2CommandBatch *batch, uint32_t store_action,
+                                              const NmV2RenderAttachmentDesc *resolve_desc);
 int32_t nm_v2_batch_set_stencil_store_action(NmV2CommandBatch *batch, uint32_t store_action);
+int32_t nm_v2_batch_set_stencil_store_action_ex(NmV2CommandBatch *batch, uint32_t store_action,
+                                                const NmV2RenderAttachmentDesc *resolve_desc);
 int32_t nm_v2_batch_end_render_pass(NmV2CommandBatch *batch);
 int32_t nm_v2_batch_bind_render_pipeline(NmV2CommandBatch *batch, const NmV2RenderPipelineDesc *desc);
 int32_t nm_v2_batch_set_viewport_scissor(NmV2CommandBatch *batch, float origin_x, float origin_y,
@@ -738,6 +742,13 @@ int32_t nm_v2_batch_begin_render_pass_mrt_full(
     NmV2CommandBatch *batch, const NmV2RenderPassDesc *desc,
     const NmV2RenderAttachmentDesc *resolves_8, uint32_t resolve_mask,
     const NmV2RenderAttachmentDesc *separate_stencil,
+    uint32_t render_array_length, const NmV2VisibilityPassDesc *visibility);
+int32_t nm_v2_batch_begin_render_pass_mrt_v2(
+    NmV2CommandBatch *batch, const NmV2RenderPassDesc *desc,
+    const NmV2RenderAttachmentDesc *resolves_8, uint32_t resolve_mask,
+    const NmV2RenderAttachmentDesc *separate_stencil,
+    const NmV2RenderAttachmentDesc *resolve_depth,
+    const NmV2RenderAttachmentDesc *resolve_stencil,
     uint32_t render_array_length, const NmV2VisibilityPassDesc *visibility);
 int32_t nm_v2_batch_set_visibility_result(NmV2CommandBatch *batch, uint32_t mode, uint64_t offset);
 int32_t nm_v2_batch_bind_render_pipeline_full_ext2(NmV2CommandBatch *batch,

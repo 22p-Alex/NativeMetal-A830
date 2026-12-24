@@ -455,6 +455,13 @@ NmEmitStatus emit_sysmem_msaa_resolve(IbWriter &writer,
                                       const NmRenderPassAttachmentDesc &dst_1x,
                                       uint32_t render_w, uint32_t render_h,
                                       uint32_t sample_count);
+NmEmitStatus emit_sysmem_msaa_ds_resolve(IbWriter &writer,
+                                         const NmRenderPassAttachmentDesc &src_msaa,
+                                         const NmRenderPassAttachmentDesc &dst_1x,
+                                         uint32_t render_w, uint32_t render_h,
+                                         uint32_t sample_count,
+                                         bool is_stencil,
+                                         uint32_t d24s8_mask = 0xFu);
 
 // Dynamic render-encoder state category bitmask for emit_metal_default_dynamic_state()
 // and per-tile GMEM dynamic state reset (avoids re-emitting untouched categories on tiles k >= 1).
@@ -517,7 +524,9 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
                                     const NmA740GmemClipRect *clip = nullptr,
                                     bool hw_vsc_active = false,
                                     bool disable_sample_counter = false,
-                                    const NmRenderPassAttachmentDesc *sep_stencil = nullptr);
+                                    const NmRenderPassAttachmentDesc *sep_stencil = nullptr,
+                                    const NmRenderPassAttachmentDesc *resolve_depth = nullptr,
+                                    const NmRenderPassAttachmentDesc *resolve_stencil = nullptr);
 NmEmitStatus emit_gmem_inter_pass_sync(IbWriter &writer);
 NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer);
 NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipelinePayload &pl,

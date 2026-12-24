@@ -5806,6 +5806,239 @@ static void test_wave_e1_ycbcr_lazy_double_buffer_isolation(id<MTLDevice> dev) {
     printf("PASS: test_wave_e1_ycbcr_lazy_double_buffer_isolation\n");
 }
 
+static void test_wave_e5_real_msaa_depth_stencil_resolve(id<MTLDevice> dev) {
+    // Verify capability SPIs advertise hardware MSAA depth & stencil resolve (Sample0, no Min/Max filter).
+    auto queryBoolSpi = [&](SEL sel) -> BOOL {
+        return ((BOOL (*)(id, SEL))objc_msgSend)(dev, sel);
+    };
+    assert(queryBoolSpi(@selector(supportsMSAADepthResolve)) == YES);
+    assert(queryBoolSpi(@selector(supportsMSAAStencilResolve)) == YES);
+    assert(queryBoolSpi(@selector(supportsMSAADepthResolveFilter)) == NO);
+    assert(queryBoolSpi(@selector(supportsMSAAStencilResolveFilter)) == NO);
+
+    const char *origEnv = getenv("NATIVE_METAL_SINGLE_SAMPLE");
+    const bool hadOrigEnv = (origEnv != nullptr);
+    std::string savedEnv = hadOrigEnv ? origEnv : "";
+    auto restoreEnv = [&]() {
+        if (hadOrigEnv) setenv("NATIVE_METAL_SINGLE_SAMPLE", savedEnv.c_str(), 1);
+        else unsetenv("NATIVE_METAL_SINGLE_SAMPLE");
+    };
+    if (nmv2_mock_is_a840()) setenv("NATIVE_METAL_SINGLE_SAMPLE", "0", 1);
+    else unsetenv("NATIVE_METAL_SINGLE_SAMPLE");
+
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    assert(q != nil);
+
+    auto makeTex = [&](MTLPixelFormat fmt, NSUInteger w, NSUInteger h, NSUInteger samples,
+                       MTLStorageMode storage) -> id<MTLTexture> {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+                                                                                      width:w
+                                                                                     height:h
+                                                                                  mipmapped:NO];
+        td.textureType = (samples > 1) ? MTLTextureType2DMultisample : MTLTextureType2D;
+        td.sampleCount = samples;
+        td.storageMode = storage;
+        td.usage = MTLTextureUsageRenderTarget |
+                   ((storage == MTLStorageModeMemoryless) ? (MTLTextureUsage)0 : MTLTextureUsageShaderRead);
+        return [dev newTextureWithDescriptor:td];
+    };
+
+    id<MTLTexture> msColor = makeTex(MTLPixelFormatBGRA8Unorm, 128, 128, 4, MTLStorageModePrivate);
+    id<MTLTexture> resColor = makeTex(MTLPixelFormatBGRA8Unorm, 128, 128, 1, MTLStorageModePrivate);
+    id<MTLTexture> msD32S8 = makeTex(MTLPixelFormatDepth32Float_Stencil8, 128, 128, 4, MTLStorageModePrivate);
+    id<MTLTexture> msD32S8Mem = makeTex(MTLPixelFormatDepth32Float_Stencil8, 128, 128, 4, MTLStorageModeMemoryless);
+    id<MTLTexture> resD32S8 = makeTex(MTLPixelFormatDepth32Float_Stencil8, 128, 128, 1, MTLStorageModePrivate);
+    id<MTLTexture> msS8 = makeTex(MTLPixelFormatStencil8, 128, 128, 4, MTLStorageModePrivate);
+    id<MTLTexture> resS8 = makeTex(MTLPixelFormatStencil8, 128, 128, 1, MTLStorageModePrivate);
+    id<MTLTexture> msD32 = makeTex(MTLPixelFormatDepth32Float, 128, 128, 4, MTLStorageModePrivate);
+    id<MTLTexture> resD32 = makeTex(MTLPixelFormatDepth32Float, 128, 128, 1, MTLStorageModePrivate);
+    id<MTLTexture> msD16 = makeTex(MTLPixelFormatDepth16Unorm, 128, 128, 4, MTLStorageModePrivate);
+    id<MTLTexture> resD16 = makeTex(MTLPixelFormatDepth16Unorm, 128, 128, 1, MTLStorageModePrivate);
+    assert(msColor && resColor && msD32S8 && msD32S8Mem && resD32S8 && msS8 && resS8 && msD32 && resD32 && msD16 && resD16);
+    assert(nm_v2_host_test_texture_hw_sample_count(msColor) == 4u);
+    assert(nm_v2_host_test_texture_hw_sample_count(msD32S8) == 4u);
+    assert(nm_v2_host_test_texture_hw_sample_count(msS8) == 4u);
+
+    auto runOk = [&](void (^configure)(MTLRenderPassDescriptor *rp),
+                     void (^during)(id<MTLRenderCommandEncoder> enc) = nil) {
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            configure(rp);
+            id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+            assert(enc != nil);
+            if (during) during(enc);
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+        }
+    };
+
+    // 1. QQ/ANGLE-Metal regression case: 4x D32S8 with stencilAttachment.resolveTexture != nil,
+    //    stencil storeAction = MultisampleResolve, depth storeAction = DontCare.
+    runOk(^(MTLRenderPassDescriptor *rp) {
+        rp.colorAttachments[0].texture = msColor;
+        rp.colorAttachments[0].resolveTexture = resColor;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+        rp.depthAttachment.texture = msD32S8;
+        rp.depthAttachment.loadAction = MTLLoadActionClear;
+        rp.depthAttachment.storeAction = MTLStoreActionDontCare;
+        rp.stencilAttachment.texture = msD32S8;
+        rp.stencilAttachment.resolveTexture = resD32S8;
+        rp.stencilAttachment.loadAction = MTLLoadActionClear;
+        rp.stencilAttachment.storeAction = MTLStoreActionMultisampleResolve;
+    });
+
+    // 2. Combined depth+stencil MultisampleResolve & StoreAndMultisampleResolve (Private & Memoryless).
+    runOk(^(MTLRenderPassDescriptor *rp) {
+        rp.colorAttachments[0].texture = msColor;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionDontCare;
+        rp.depthAttachment.texture = msD32S8;
+        rp.depthAttachment.resolveTexture = resD32S8;
+        rp.depthAttachment.loadAction = MTLLoadActionClear;
+        rp.depthAttachment.storeAction = MTLStoreActionStoreAndMultisampleResolve;
+        rp.stencilAttachment.texture = msD32S8;
+        rp.stencilAttachment.resolveTexture = resD32S8;
+        rp.stencilAttachment.loadAction = MTLLoadActionClear;
+        rp.stencilAttachment.storeAction = MTLStoreActionStoreAndMultisampleResolve;
+    });
+    runOk(^(MTLRenderPassDescriptor *rp) {
+        rp.colorAttachments[0].texture = msColor;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionDontCare;
+        rp.depthAttachment.texture = msD32S8Mem;
+        rp.depthAttachment.resolveTexture = resD32S8;
+        rp.depthAttachment.loadAction = MTLLoadActionClear;
+        rp.depthAttachment.storeAction = MTLStoreActionMultisampleResolve;
+        rp.stencilAttachment.texture = msD32S8Mem;
+        rp.stencilAttachment.resolveTexture = resD32S8;
+        rp.stencilAttachment.loadAction = MTLLoadActionClear;
+        rp.stencilAttachment.storeAction = MTLStoreActionMultisampleResolve;
+    });
+
+    // 3. Standalone Stencil8, Depth16Unorm, and separate Depth32Float + Stencil8 MSAA resolves.
+    runOk(^(MTLRenderPassDescriptor *rp) {
+        rp.colorAttachments[0].texture = msColor;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionDontCare;
+        rp.stencilAttachment.texture = msS8;
+        rp.stencilAttachment.resolveTexture = resS8;
+        rp.stencilAttachment.loadAction = MTLLoadActionClear;
+        rp.stencilAttachment.storeAction = MTLStoreActionMultisampleResolve;
+    });
+    runOk(^(MTLRenderPassDescriptor *rp) {
+        rp.colorAttachments[0].texture = msColor;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionDontCare;
+        rp.depthAttachment.texture = msD16;
+        rp.depthAttachment.resolveTexture = resD16;
+        rp.depthAttachment.loadAction = MTLLoadActionClear;
+        rp.depthAttachment.storeAction = MTLStoreActionMultisampleResolve;
+    });
+    runOk(^(MTLRenderPassDescriptor *rp) {
+        rp.colorAttachments[0].texture = msColor;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionDontCare;
+        rp.depthAttachment.texture = msD32;
+        rp.depthAttachment.resolveTexture = resD32;
+        rp.depthAttachment.loadAction = MTLLoadActionClear;
+        rp.depthAttachment.storeAction = MTLStoreActionMultisampleResolve;
+        rp.stencilAttachment.texture = msS8;
+        rp.stencilAttachment.resolveTexture = resS8;
+        rp.stencilAttachment.loadAction = MTLLoadActionClear;
+        rp.stencilAttachment.storeAction = MTLStoreActionMultisampleResolve;
+    });
+
+    // 4. Deferred MTLStoreActionUnknown + setDepthStoreAction: / setStencilStoreAction: (ANGLE-Metal pattern).
+    runOk(^(MTLRenderPassDescriptor *rp) {
+        rp.colorAttachments[0].texture = msColor;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionDontCare;
+        rp.depthAttachment.texture = msD32S8;
+        rp.depthAttachment.resolveTexture = resD32S8;
+        rp.depthAttachment.loadAction = MTLLoadActionClear;
+        rp.depthAttachment.storeAction = MTLStoreActionUnknown;
+        rp.stencilAttachment.texture = msD32S8;
+        rp.stencilAttachment.resolveTexture = resD32S8;
+        rp.stencilAttachment.loadAction = MTLLoadActionClear;
+        rp.stencilAttachment.storeAction = MTLStoreActionUnknown;
+    }, ^(id<MTLRenderCommandEncoder> enc) {
+        [enc setDepthStoreAction:MTLStoreActionMultisampleResolve];
+        [enc setStencilStoreAction:MTLStoreActionStoreAndMultisampleResolve];
+    });
+
+    // 5. resolveTexture != nil with Store / DontCare must succeed cleanly without resolving.
+    runOk(^(MTLRenderPassDescriptor *rp) {
+        rp.colorAttachments[0].texture = msColor;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionDontCare;
+        rp.depthAttachment.texture = msD32S8;
+        rp.depthAttachment.resolveTexture = resD32S8;
+        rp.depthAttachment.loadAction = MTLLoadActionClear;
+        rp.depthAttachment.storeAction = MTLStoreActionStore;
+        rp.stencilAttachment.texture = msD32S8;
+        rp.stencilAttachment.resolveTexture = resD32S8;
+        rp.stencilAttachment.loadAction = MTLLoadActionClear;
+        rp.stencilAttachment.storeAction = MTLStoreActionDontCare;
+    });
+
+    // 5b. Cross-format stencil plane resolve: 4x D32S8 stencil -> 1x Stencil8 (valid in Metal).
+    runOk(^(MTLRenderPassDescriptor *rp) {
+        rp.colorAttachments[0].texture = msColor;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionDontCare;
+        rp.depthAttachment.texture = msD32S8;
+        rp.depthAttachment.loadAction = MTLLoadActionClear;
+        rp.depthAttachment.storeAction = MTLStoreActionDontCare;
+        rp.stencilAttachment.texture = msD32S8;
+        rp.stencilAttachment.resolveTexture = resS8;
+        rp.stencilAttachment.loadAction = MTLLoadActionClear;
+        rp.stencilAttachment.storeAction = MTLStoreActionMultisampleResolve;
+    });
+
+    // 6. Negative validation: mismatched pixel format and non-1x resolveTexture must report CB error cleanly.
+    {
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = msColor;
+            rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rp.colorAttachments[0].storeAction = MTLStoreActionDontCare;
+            rp.stencilAttachment.texture = msD32S8;
+            rp.stencilAttachment.resolveTexture = resD32; // format mismatch: D32S8 stencil vs Depth32Float
+            rp.stencilAttachment.loadAction = MTLLoadActionClear;
+            rp.stencilAttachment.storeAction = MTLStoreActionMultisampleResolve;
+            id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            assert(cb.error != nil);
+        }
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = msColor;
+            rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rp.colorAttachments[0].storeAction = MTLStoreActionDontCare;
+            rp.depthAttachment.texture = msD32;
+            rp.depthAttachment.resolveTexture = msD32; // aliased & 4x resolve target
+            rp.depthAttachment.loadAction = MTLLoadActionClear;
+            rp.depthAttachment.storeAction = MTLStoreActionMultisampleResolve;
+            id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            assert(cb.error != nil);
+        }
+    }
+
+    restoreEnv();
+    printf("PASS: test_wave_e5_real_msaa_depth_stencil_resolve\n");
+}
+
 int main() {
     unsigned selectedTests = 0;
     // Keep PASS lines that precede a failing assert(): stdout is a pipe under run_objc_tests.py.
@@ -5872,6 +6105,7 @@ int main() {
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
         NMV2_RUN_TEST(test_wave_e1_command_queue_max_cb_backpressure, dev);
         NMV2_RUN_TEST(test_wave_e1_ycbcr_lazy_double_buffer_isolation, dev);
+        NMV2_RUN_TEST(test_wave_e5_real_msaa_depth_stencil_resolve, dev);
         // Last on this shared device. A simulated fault invalidates its generation.
         NMV2_RUN_TEST(test_r16_device_status_poll_restart_and_fault, dev);
     }

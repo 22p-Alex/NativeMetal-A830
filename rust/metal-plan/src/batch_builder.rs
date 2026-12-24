@@ -571,6 +571,8 @@ pub struct CommandPlan {
     /// Pass-scoped separate stencil attachments (`(pass_id, attachment)`) when a render pass
     /// pairs distinct depth and stencil textures. Empty on combined/depth-only/stencil-only passes.
     pass_separate_stencil: Vec<(u32, RenderPassAttachment)>,
+    /// Pass-scoped 1x MSAA stencil resolve target (`(pass_id, resolve_texture)`).
+    pass_stencil_resolve: Vec<(u32, NmResourceToken)>,
     /// Batch-scoped 32B-aligned OQ scratch buffer `(token, gpu_va, size_bytes)` for `NmPm4OqConfig`.
     oq_scratch: Option<(NmResourceToken, u64, u32)>,
     /// Conservative emitter IB budget limits used to ensure planner GMEM fusion never exceeds
@@ -599,6 +601,7 @@ impl CommandPlan {
             pass_use_resources: BTreeMap::new(),
             pass_visibility: Vec::new(),
             pass_separate_stencil: Vec::new(),
+            pass_stencil_resolve: Vec::new(),
             oq_scratch: None,
             max_ib_dwords: 16384,
             max_ib_bo_refs: 256,
@@ -632,6 +635,7 @@ impl CommandPlan {
             pass_use_resources: BTreeMap::new(),
             pass_visibility: Vec::new(),
             pass_separate_stencil: Vec::new(),
+            pass_stencil_resolve: Vec::new(),
             oq_scratch: None,
             max_ib_dwords: 16384,
             max_ib_bo_refs: 256,
@@ -677,6 +681,7 @@ impl CommandPlan {
         self.pass_use_resources.clear();
         self.pass_visibility.clear();
         self.pass_separate_stencil.clear();
+        self.pass_stencil_resolve.clear();
         self.oq_scratch = None;
         self.committed = false;
     }
@@ -796,6 +801,11 @@ impl CommandPlan {
         }
         if let Some(ds) = desc.depth_stencil_attachment {
             self.explicit_leases.add(ds.texture, ACCESS_READ | ACCESS_WRITE);
+            if let Some(res_tex) = ds.resolve_texture {
+                if res_tex.id != 0 {
+                    self.explicit_leases.add(res_tex, ACCESS_WRITE);
+                }
+            }
         }
         let pid = self.next_pass_id;
         self.next_pass_id += 1;
@@ -914,17 +924,56 @@ impl CommandPlan {
         array_len: u32,
         visibility: Option<(NmResourceToken, VisibilityResultType)>,
     ) -> Result<u32, PlanError> {
+        self.begin_render_pass_from_parts_v2(
+            colors,
+            depth_stencil_attachment,
+            separate_stencil_attachment,
+            None,
+            render_width,
+            render_height,
+            sample_count,
+            render_mode,
+            stencil_clear_value,
+            stencil_flags,
+            unsplittable,
+            array_len,
+            visibility,
+        )
+    }
+
+    /// Open a render pass from borrowed attachment parts with optional separate stencil
+    /// attachment, optional 1x MSAA stencil resolve target, and optional visibility buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_render_pass_from_parts_v2(
+        &mut self,
+        colors: &[RenderPassAttachment],
+        depth_stencil_attachment: Option<RenderPassAttachment>,
+        separate_stencil_attachment: Option<RenderPassAttachment>,
+        stencil_resolve_texture: Option<NmResourceToken>,
+        render_width: u32,
+        render_height: u32,
+        sample_count: u32,
+        render_mode: RenderMode,
+        stencil_clear_value: u32,
+        stencil_flags: u32,
+        unsplittable: bool,
+        array_len: u32,
+        visibility: Option<(NmResourceToken, VisibilityResultType)>,
+    ) -> Result<u32, PlanError> {
         if let Some(st) = separate_stencil_attachment {
-            if depth_stencil_attachment.is_none()
-                || st.texture.id == 0
-                || st.resolve_texture.is_some()
-                || matches!(
-                    st.store_action,
-                    StoreAction::MultisampleResolve | StoreAction::StoreAndMultisampleResolve
-                )
-            {
+            if depth_stencil_attachment.is_none() || st.texture.id == 0 {
                 return Err(EmitStatus::UnsupportedFeature.into());
             }
+        }
+        let eff_stencil_resolve = stencil_resolve_texture
+            .filter(|t| t.id != 0)
+            .or_else(|| {
+                separate_stencil_attachment
+                    .and_then(|st| st.resolve_texture)
+                    .filter(|t| t.id != 0)
+            });
+        if eff_stencil_resolve.is_some() && depth_stencil_attachment.is_none() {
+            return Err(EmitStatus::UnsupportedFeature.into());
         }
         let pid = self.begin_render_pass_from_parts_with_visibility(
             colors,
@@ -946,6 +995,10 @@ impl CommandPlan {
         if let Some(st) = separate_stencil_attachment {
             self.explicit_leases.add(st.texture, ACCESS_READ | ACCESS_WRITE);
             self.pass_separate_stencil.push((pid, st));
+        }
+        if let Some(sres) = eff_stencil_resolve {
+            self.explicit_leases.add(sres, ACCESS_WRITE);
+            self.pass_stencil_resolve.push((pid, sres));
         }
         Ok(pid)
     }
@@ -1079,56 +1132,137 @@ impl CommandPlan {
 
     /// Deferred `MTLRenderCommandEncoder::setDepthStoreAction:` before `endEncoding`.
     pub fn set_depth_store_action(&mut self, store_action: StoreAction) -> Result<(), PlanError> {
-        if matches!(
-            store_action,
-            StoreAction::MultisampleResolve | StoreAction::StoreAndMultisampleResolve
-        ) {
-            return Err(EmitStatus::UnsupportedFeature.into());
+        self.set_depth_store_action_with_resolve(store_action, None)
+    }
+
+    pub fn set_depth_store_action_with_resolve(
+        &mut self,
+        store_action: StoreAction,
+        resolve_texture: Option<NmResourceToken>,
+    ) -> Result<(), PlanError> {
+        let mut lease_resolve: Option<NmResourceToken> = None;
+        {
+            let rp = self.active_pass_desc_mut()?;
+            let samples = rp.sample_count.max(1);
+            let wants_resolve = matches!(
+                store_action,
+                StoreAction::MultisampleResolve | StoreAction::StoreAndMultisampleResolve
+            );
+            if let Some(ref mut ds) = rp.depth_stencil_attachment {
+                if wants_resolve {
+                    if samples <= 1 {
+                        return Err(EmitStatus::UnsupportedFeature.into());
+                    }
+                    let eff_resolve = resolve_texture
+                        .filter(|t| t.id != 0)
+                        .or_else(|| ds.resolve_texture.filter(|t| t.id != 0));
+                    let Some(rtok) = eff_resolve else {
+                        return Err(EmitStatus::UnsupportedFeature.into());
+                    };
+                    if rtok == ds.texture {
+                        return Err(EmitStatus::InvalidArgument.into());
+                    }
+                    ds.store_action = store_action;
+                    ds.resolve_texture = Some(rtok);
+                    lease_resolve = Some(rtok);
+                } else {
+                    ds.store_action = store_action;
+                    ds.resolve_texture = None;
+                }
+            } else if wants_resolve {
+                return Err(EmitStatus::UnsupportedFeature.into());
+            }
         }
-        let rp = self.active_pass_desc_mut()?;
-        if let Some(ref mut ds) = rp.depth_stencil_attachment {
-            ds.store_action = store_action;
+        if let Some(rtok) = lease_resolve {
+            self.explicit_leases.add(rtok, ACCESS_WRITE);
         }
         Ok(())
     }
 
     /// Deferred `MTLRenderCommandEncoder::setStencilStoreAction:` before `endEncoding`.
     pub fn set_stencil_store_action(&mut self, store_action: StoreAction) -> Result<(), PlanError> {
+        self.set_stencil_store_action_with_resolve(store_action, None)
+    }
+
+    pub fn set_stencil_store_action_with_resolve(
+        &mut self,
+        store_action: StoreAction,
+        resolve_texture: Option<NmResourceToken>,
+    ) -> Result<(), PlanError> {
         use native_metal_schema::attachment_flags;
-        if matches!(
+        let active_pid = self.active_pass_id;
+        let sep_st_opt = pass_separate_stencil_for(&self.pass_separate_stencil, active_pid);
+        let has_sep_stencil = sep_st_opt.is_some();
+        let existing_sres = pass_stencil_resolve_for(&self.pass_stencil_resolve, active_pid);
+        let wants_resolve = matches!(
             store_action,
             StoreAction::MultisampleResolve | StoreAction::StoreAndMultisampleResolve
-        ) {
-            return Err(EmitStatus::UnsupportedFeature.into());
-        }
-        let active_pid = self.active_pass_id;
-        let has_sep_stencil = pass_separate_stencil_for(&self.pass_separate_stencil, active_pid).is_some();
-        let rp = self.active_pass_desc_mut()?;
-        if let Some(ds) = rp.depth_stencil_attachment {
-            let s_load = if (rp.stencil_flags & attachment_flags::HAS_STENCIL_ACTIONS) != 0 {
-                (rp.stencil_flags >> attachment_flags::STENCIL_LOAD_SHIFT)
-                    & attachment_flags::STENCIL_LOAD_MASK
-            } else {
-                (ds.load_action as u32) & attachment_flags::STENCIL_LOAD_MASK
-            };
-            rp.stencil_flags = attachment_flags::HAS_STENCIL_ACTIONS
-                | ((s_load & attachment_flags::STENCIL_LOAD_MASK)
-                    << attachment_flags::STENCIL_LOAD_SHIFT)
-                | (((store_action as u32) & attachment_flags::STENCIL_STORE_MASK)
-                    << attachment_flags::STENCIL_STORE_SHIFT)
-                | if has_sep_stencil {
-                    attachment_flags::HAS_SEPARATE_STENCIL
+        );
+        let mut new_sres: Option<NmResourceToken> = None;
+        {
+            let rp = self.active_pass_desc_mut()?;
+            let samples = rp.sample_count.max(1);
+            if let Some(ds) = rp.depth_stencil_attachment {
+                if wants_resolve {
+                    if samples <= 1 {
+                        return Err(EmitStatus::UnsupportedFeature.into());
+                    }
+                    let eff_resolve = resolve_texture
+                        .filter(|t| t.id != 0)
+                        .or_else(|| existing_sres.filter(|t| t.id != 0));
+                    let Some(rtok) = eff_resolve else {
+                        return Err(EmitStatus::UnsupportedFeature.into());
+                    };
+                    let src_tok = sep_st_opt.map(|st| st.texture).unwrap_or(ds.texture);
+                    if rtok == src_tok {
+                        return Err(EmitStatus::InvalidArgument.into());
+                    }
+                    new_sres = Some(rtok);
+                }
+                let s_load = if (rp.stencil_flags & attachment_flags::HAS_STENCIL_ACTIONS) != 0 {
+                    (rp.stencil_flags >> attachment_flags::STENCIL_LOAD_SHIFT)
+                        & attachment_flags::STENCIL_LOAD_MASK
                 } else {
-                    0
+                    (ds.load_action as u32) & attachment_flags::STENCIL_LOAD_MASK
                 };
+                rp.stencil_flags = attachment_flags::HAS_STENCIL_ACTIONS
+                    | ((s_load & attachment_flags::STENCIL_LOAD_MASK)
+                        << attachment_flags::STENCIL_LOAD_SHIFT)
+                    | (((store_action as u32) & attachment_flags::STENCIL_STORE_MASK)
+                        << attachment_flags::STENCIL_STORE_SHIFT)
+                    | if has_sep_stencil {
+                        attachment_flags::HAS_SEPARATE_STENCIL
+                    } else {
+                        0
+                    };
+            } else if wants_resolve {
+                return Err(EmitStatus::UnsupportedFeature.into());
+            }
         }
         if has_sep_stencil {
             for &mut (pid, ref mut st) in &mut self.pass_separate_stencil {
                 if pid == active_pid {
                     st.store_action = store_action;
+                    st.resolve_texture = new_sres;
                     break;
                 }
             }
+        }
+        if let Some(rtok) = new_sres {
+            let mut updated = false;
+            for &mut (pid, ref mut tok) in &mut self.pass_stencil_resolve {
+                if pid == active_pid {
+                    *tok = rtok;
+                    updated = true;
+                    break;
+                }
+            }
+            if !updated {
+                self.pass_stencil_resolve.push((active_pid, rtok));
+            }
+            self.explicit_leases.add(rtok, ACCESS_WRITE);
+        } else {
+            self.pass_stencil_resolve.retain(|&(pid, _)| pid != active_pid);
         }
         Ok(())
     }
@@ -2812,7 +2946,9 @@ impl CommandPlan {
                                     };
                                     if !matches!(ds.load_action, LoadAction::Clear)
                                         && !stencil_clears
+                                        && ds.resolve_texture.is_none()
                                         && pass_separate_stencil_for(&self.pass_separate_stencil, *pass_id).is_none()
+                                        && pass_stencil_resolve_for(&self.pass_stencil_resolve, *pass_id).is_none()
                                     {
                                         let (va, end) = tok_va(ds.texture);
                                         let t = (ds.texture.id, va, end);
@@ -2922,12 +3058,20 @@ impl CommandPlan {
                                     let (va, end) = token_va_range(ds.texture);
                                     scan_targets.push((ds.texture.id, va, end));
                                 }
+                                if let Some(rt) = ds.resolve_texture {
+                                    let (rva, rend) = token_va_range(rt);
+                                    scan_targets.push((rt.id, rva, rend));
+                                }
                             }
                             if let Some(st) = pass_separate_stencil_for(&self.pass_separate_stencil, *pass_id) {
                                 if !pass_ds_read_only.get(pass_id).copied().unwrap_or(false) {
                                     let (va, end) = token_va_range(st.texture);
                                     scan_targets.push((st.texture.id, va, end));
                                 }
+                            }
+                            if let Some(srt) = pass_stencil_resolve_for(&self.pass_stencil_resolve, *pass_id) {
+                                let (rva, rend) = token_va_range(srt);
+                                scan_targets.push((srt.id, rva, rend));
                             }
                             // #250.2: Also check per-pass useResource:/useHeap: declarations for
                             // argument-buffer / heap self-feedback and UAV writes!
@@ -3069,6 +3213,7 @@ impl CommandPlan {
                 &mut self.pass_use_resources,
                 &self.pass_visibility,
                 &self.pass_separate_stencil,
+                &self.pass_stencil_resolve,
                 self.max_ib_dwords,
                 self.max_ib_bo_refs,
                 self.max_ib_relocs,
@@ -3117,6 +3262,7 @@ impl CommandPlan {
         let arenas = &self.arenas;
         let pass_visibility = &self.pass_visibility;
         let pass_separate_stencil = &self.pass_separate_stencil;
+        let pass_stencil_resolve = &self.pass_stencil_resolve;
         let mut cur_pass_vis_buf_size: u64 = 0;
         // Per-op & per-pass scratch borrowed from `PrepareScratch` (zero per-batch Vec allocs).
         let ext2_relocs = &mut scratch.ext2_relocs;
@@ -3151,6 +3297,7 @@ impl CommandPlan {
                     cur_pass_vis_buf_size = 0;
                     let vis_entry = pass_visibility_for(pass_visibility, pass_id);
                     let sep_stencil_entry = pass_separate_stencil_for(pass_separate_stencil, pass_id);
+                    let stencil_resolve_entry = pass_stencil_resolve_for(pass_stencil_resolve, pass_id);
                     let mut pay_off = 0u32;
                     let mut pay_len = 0u32;
                     att_relocs.clear();
@@ -3214,6 +3361,11 @@ impl CommandPlan {
                             if let Some(st) = sep_stencil_entry {
                                 if st.texture.id != 0 {
                                     pass_att_domains.push((st.texture, registry.alias_domain(st.texture)));
+                                }
+                            }
+                            if let Some(sres_tok) = stencil_resolve_entry {
+                                if sres_tok.id != 0 {
+                                    pass_att_domains.push((sres_tok, registry.alias_domain(sres_tok)));
                                 }
                             }
                             if let Some((vis_tok, _)) = vis_entry {
@@ -3538,16 +3690,10 @@ impl CommandPlan {
                         let mut ds_rdesc_opt: Option<NmResourceDescriptor> = None;
                         let mut sep_stencil_rdesc_opt: Option<NmResourceDescriptor> = None;
                         let mut sep_stencil_att_pl: Option<NmRenderPassAttachmentDesc> = None;
+                        let mut resolve_depth_att_pl: Option<NmRenderPassAttachmentDesc> = None;
+                        let mut resolve_stencil_att_pl: Option<NmRenderPassAttachmentDesc> = None;
                         if let Some(ds) = rp.depth_stencil_attachment {
-                            if ds.resolve_texture.is_some()
-                                || matches!(
-                                    ds.store_action,
-                                    StoreAction::MultisampleResolve
-                                        | StoreAction::StoreAndMultisampleResolve
-                                )
-                            {
-                                return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
-                            }
+                            use native_metal_schema::attachment_flags;
                             let ridx = ensure_res(ds.texture, &mut resources, res_index_by_id)?;
                             let rdesc = resources[ridx as usize];
                             ds_rdesc_opt = Some(rdesc);
@@ -3572,26 +3718,40 @@ impl CommandPlan {
                             }
                             let has_embedded_stencil = !has_sep_stencil
                                 && format_has_stencil(rdesc.pixel_format);
+                            let ds_wants_depth_resolve = !is_s8_only
+                                && matches!(
+                                    ds.store_action,
+                                    StoreAction::MultisampleResolve
+                                        | StoreAction::StoreAndMultisampleResolve
+                                );
                             let depth_needs_io = !is_s8_only
                                 && (matches!(ds.load_action, LoadAction::Load)
-                                    || matches!(ds.store_action, StoreAction::Store));
+                                    || matches!(
+                                        ds.store_action,
+                                        StoreAction::Store | StoreAction::StoreAndMultisampleResolve
+                                    ));
+                            let (emb_s_load, emb_s_store) =
+                                if (rp.stencil_flags & attachment_flags::HAS_STENCIL_ACTIONS) != 0 {
+                                    (
+                                        (rp.stencil_flags >> attachment_flags::STENCIL_LOAD_SHIFT)
+                                            & attachment_flags::STENCIL_LOAD_MASK,
+                                        (rp.stencil_flags >> attachment_flags::STENCIL_STORE_SHIFT)
+                                            & attachment_flags::STENCIL_STORE_MASK,
+                                    )
+                                } else {
+                                    (ds.load_action as u32, ds.store_action as u32)
+                                };
+                            let emb_stencil_wants_resolve = has_embedded_stencil
+                                && (emb_s_store == StoreAction::MultisampleResolve as u32
+                                    || emb_s_store
+                                        == StoreAction::StoreAndMultisampleResolve as u32);
                             let (emb_stencil_needs_io, emb_stencil_clears) = if has_embedded_stencil {
-                                use native_metal_schema::attachment_flags;
-                                let (s_load, s_store) =
-                                    if (rp.stencil_flags & attachment_flags::HAS_STENCIL_ACTIONS) != 0 {
-                                        (
-                                            (rp.stencil_flags >> attachment_flags::STENCIL_LOAD_SHIFT)
-                                                & attachment_flags::STENCIL_LOAD_MASK,
-                                            (rp.stencil_flags >> attachment_flags::STENCIL_STORE_SHIFT)
-                                                & attachment_flags::STENCIL_STORE_MASK,
-                                        )
-                                    } else {
-                                        (ds.load_action as u32, ds.store_action as u32)
-                                    };
                                 (
-                                    s_load == LoadAction::Load as u32
-                                        || s_store == StoreAction::Store as u32,
-                                    s_load == LoadAction::Clear as u32,
+                                    emb_s_load == LoadAction::Load as u32
+                                        || emb_s_store == StoreAction::Store as u32
+                                        || emb_s_store
+                                            == StoreAction::StoreAndMultisampleResolve as u32,
+                                    emb_s_load == LoadAction::Clear as u32,
                                 )
                             } else {
                                 (false, false)
@@ -3626,27 +3786,97 @@ impl CommandPlan {
                                 skip_stencil_plane: has_sep_stencil,
                                 stencil_plane_only: false,
                             });
-                            let ds_flags = if has_sep_stencil {
-                                rp.stencil_flags | native_metal_schema::attachment_flags::HAS_SEPARATE_STENCIL
-                            } else {
-                                rp.stencil_flags & !native_metal_schema::attachment_flags::HAS_SEPARATE_STENCIL
-                            };
-                            pl.depth_stencil = NmRenderPassAttachmentDesc {
-                                va: rdesc.gpu_addr.va,
-                                size_bytes: rdesc.gpu_addr.size_bytes,
-                                width: rdesc.width,
-                                height: rdesc.height,
-                                stride_bytes: rdesc.stride_bytes,
-                                array_pitch_bytes: ds_array_pitch,
-                                pixel_format: rdesc.pixel_format,
-                                layout: rdesc.layout,
-                                load_action: ds.load_action as u16,
-                                store_action: ds.store_action as u16,
-                                clear_value: ds.clear_value,
-                                sample_count: samples,
-                                flags: ds_flags,
-                            };
-                            att_relocs.push((ridx, rdesc.gpu_addr.va));
+                            let mut ds_flags = (rp.stencil_flags
+                                & !(attachment_flags::HAS_SEPARATE_STENCIL
+                                    | attachment_flags::HAS_RESOLVE_TARGET
+                                    | attachment_flags::HAS_STENCIL_RESOLVE_TARGET))
+                                | if has_sep_stencil {
+                                    attachment_flags::HAS_SEPARATE_STENCIL
+                                } else {
+                                    0
+                                };
+                            if ds_wants_depth_resolve {
+                                if samples <= 1 {
+                                    return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                                }
+                                let Some(res_tok) = ds.resolve_texture.filter(|t| t.id != 0) else {
+                                    return Err(PlanError::Emit(EmitStatus::InvalidArgument));
+                                };
+                                if res_tok == ds.texture {
+                                    return Err(PlanError::Emit(EmitStatus::InvalidArgument));
+                                }
+                                let res_idx =
+                                    ensure_res(res_tok, &mut resources, res_index_by_id)?;
+                                let res_desc = resources[res_idx as usize];
+                                let depth_fmt_compat = match rdesc.pixel_format {
+                                    f if f == PixelFormat::Depth16Unorm as u16 => {
+                                        res_desc.pixel_format == PixelFormat::Depth16Unorm as u16
+                                    }
+                                    f if f == PixelFormat::Depth32Float as u16
+                                        || f == PixelFormat::Depth32FloatStencil8 as u16 =>
+                                    {
+                                        res_desc.pixel_format == PixelFormat::Depth32Float as u16
+                                            || res_desc.pixel_format
+                                                == PixelFormat::Depth32FloatStencil8 as u16
+                                    }
+                                    f if f == PixelFormat::Depth24Stencil8 as u16 => {
+                                        res_desc.pixel_format == PixelFormat::Depth24Stencil8 as u16
+                                    }
+                                    _ => false,
+                                };
+                                if !depth_fmt_compat
+                                    || res_desc.width < rp.render_width
+                                    || res_desc.height < rp.render_height
+                                    || res_desc.layout == ImageLayout::Linear as u16
+                                    || (format_has_stencil(res_desc.pixel_format)
+                                        && res_desc.layout != ImageLayout::Tiled6_3 as u16)
+                                {
+                                    return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                                }
+                                validate_ubwc_usage(&res_desc, 1)?;
+                                let res_array_pitch = if res_desc.layout == ImageLayout::Tiled6_3 as u16
+                                {
+                                    crate::layout::validate_tiled63_surface(&res_desc, 1)
+                                        .map(|t| t.layer_size)
+                                        .ok_or(PlanError::Emit(EmitStatus::InvalidAlignment))?
+                                } else if res_desc.layout == ImageLayout::Ubwc4 as u16 {
+                                    crate::layout::validate_ubwc4_surface(&res_desc, 1)
+                                        .map(|u| u.pixel_layer_size)
+                                        .ok_or(PlanError::Emit(EmitStatus::InvalidAlignment))?
+                                } else {
+                                    return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                                };
+                                emit_barrier_if_needed(
+                                    hazards,
+                                    &mut commands,
+                                    0,
+                                    false,
+                                    res_tok,
+                                    stage_mask::DEPTH_STENCIL,
+                                    ACCESS_WRITE,
+                                );
+                                ds_flags |= attachment_flags::HAS_RESOLVE_TARGET;
+                                resolve_descs.push(res_desc);
+                                resolve_depth_att_pl = Some(NmRenderPassAttachmentDesc {
+                                    va: res_desc.gpu_addr.va,
+                                    size_bytes: res_desc.gpu_addr.size_bytes,
+                                    width: res_desc.width,
+                                    height: res_desc.height,
+                                    stride_bytes: res_desc.stride_bytes,
+                                    array_pitch_bytes: res_array_pitch,
+                                    pixel_format: res_desc.pixel_format,
+                                    layout: res_desc.layout,
+                                    load_action: LoadAction::DontCare as u16,
+                                    store_action: StoreAction::Store as u16,
+                                    clear_value: [0; 4],
+                                    sample_count: 1,
+                                    flags: 0,
+                                });
+                                att_relocs.push((res_idx, res_desc.gpu_addr.va));
+                            }
+                            let mut sep_stencil_wants_resolve = false;
+                            let mut stencil_src_tok = ds.texture;
+                            let mut stencil_src_fmt = rdesc.pixel_format;
 
                             if let Some(st) = sep_stencil_entry {
                                 let st_ridx = ensure_res(st.texture, &mut resources, res_index_by_id)?;
@@ -3657,6 +3887,8 @@ impl CommandPlan {
                                     return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
                                 }
                                 sep_stencil_rdesc_opt = Some(st_rdesc);
+                                stencil_src_tok = st.texture;
+                                stencil_src_fmt = st_rdesc.pixel_format;
                                 emit_barrier_if_needed(
                                     hazards,
                                     &mut commands,
@@ -3666,7 +3898,6 @@ impl CommandPlan {
                                     stage_mask::DEPTH_STENCIL,
                                     ACCESS_READ | ACCESS_WRITE,
                                 );
-                                use native_metal_schema::attachment_flags;
                                 let (s_load, s_store) =
                                     if (rp.stencil_flags & attachment_flags::HAS_STENCIL_ACTIONS) != 0 {
                                         (
@@ -3678,8 +3909,13 @@ impl CommandPlan {
                                     } else {
                                         (st.load_action as u32, st.store_action as u32)
                                     };
+                                sep_stencil_wants_resolve =
+                                    s_store == StoreAction::MultisampleResolve as u32
+                                        || s_store
+                                            == StoreAction::StoreAndMultisampleResolve as u32;
                                 let st_needs_io = s_load == LoadAction::Load as u32
-                                    || s_store == StoreAction::Store as u32;
+                                    || s_store == StoreAction::Store as u32
+                                    || s_store == StoreAction::StoreAndMultisampleResolve as u32;
                                 let st_is_cleared = s_load == LoadAction::Clear as u32;
                                 if st_needs_io
                                     && (st_rdesc.layout != ImageLayout::Tiled6_3 as u16
@@ -3721,6 +3957,98 @@ impl CommandPlan {
                                 });
                                 att_relocs.push((st_ridx, st_rdesc.gpu_addr.va));
                             }
+                            let stencil_wants_resolve =
+                                emb_stencil_wants_resolve || sep_stencil_wants_resolve;
+                            if stencil_wants_resolve {
+                                if samples <= 1 {
+                                    return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                                }
+                                let eff_sres_tok = stencil_resolve_entry
+                                    .filter(|t| t.id != 0)
+                                    .or_else(|| {
+                                        if is_s8_only {
+                                            ds.resolve_texture.filter(|t| t.id != 0)
+                                        } else {
+                                            None
+                                        }
+                                    });
+                                let Some(sres_tok) = eff_sres_tok else {
+                                    return Err(PlanError::Emit(EmitStatus::InvalidArgument));
+                                };
+                                if sres_tok == stencil_src_tok {
+                                    return Err(PlanError::Emit(EmitStatus::InvalidArgument));
+                                }
+                                let sres_idx =
+                                    ensure_res(sres_tok, &mut resources, res_index_by_id)?;
+                                let sres_desc = resources[sres_idx as usize];
+                                let stencil_fmt_compat = match stencil_src_fmt {
+                                    f if f == PixelFormat::Stencil8 as u16
+                                        || f == PixelFormat::Depth32FloatStencil8 as u16 =>
+                                    {
+                                        sres_desc.pixel_format == PixelFormat::Stencil8 as u16
+                                            || sres_desc.pixel_format
+                                                == PixelFormat::Depth32FloatStencil8 as u16
+                                    }
+                                    f if f == PixelFormat::Depth24Stencil8 as u16 => {
+                                        sres_desc.pixel_format == PixelFormat::Depth24Stencil8 as u16
+                                    }
+                                    _ => false,
+                                };
+                                if !stencil_fmt_compat
+                                    || sres_desc.width < rp.render_width
+                                    || sres_desc.height < rp.render_height
+                                    || sres_desc.layout != ImageLayout::Tiled6_3 as u16
+                                {
+                                    return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                                }
+                                let sres_array_pitch =
+                                    crate::layout::validate_tiled63_surface(&sres_desc, 1)
+                                        .map(|t| t.layer_size)
+                                        .ok_or(PlanError::Emit(EmitStatus::InvalidAlignment))?;
+                                emit_barrier_if_needed(
+                                    hazards,
+                                    &mut commands,
+                                    0,
+                                    false,
+                                    sres_tok,
+                                    stage_mask::DEPTH_STENCIL,
+                                    ACCESS_WRITE,
+                                );
+                                ds_flags |= attachment_flags::HAS_STENCIL_RESOLVE_TARGET;
+                                resolve_descs.push(sres_desc);
+                                resolve_stencil_att_pl = Some(NmRenderPassAttachmentDesc {
+                                    va: sres_desc.gpu_addr.va,
+                                    size_bytes: sres_desc.gpu_addr.size_bytes,
+                                    width: sres_desc.width,
+                                    height: sres_desc.height,
+                                    stride_bytes: sres_desc.stride_bytes,
+                                    array_pitch_bytes: sres_array_pitch,
+                                    pixel_format: sres_desc.pixel_format,
+                                    layout: sres_desc.layout,
+                                    load_action: LoadAction::DontCare as u16,
+                                    store_action: StoreAction::Store as u16,
+                                    clear_value: [0; 4],
+                                    sample_count: 1,
+                                    flags: 0,
+                                });
+                                att_relocs.push((sres_idx, sres_desc.gpu_addr.va));
+                            }
+                            pl.depth_stencil = NmRenderPassAttachmentDesc {
+                                va: rdesc.gpu_addr.va,
+                                size_bytes: rdesc.gpu_addr.size_bytes,
+                                width: rdesc.width,
+                                height: rdesc.height,
+                                stride_bytes: rdesc.stride_bytes,
+                                array_pitch_bytes: ds_array_pitch,
+                                pixel_format: rdesc.pixel_format,
+                                layout: rdesc.layout,
+                                load_action: ds.load_action as u16,
+                                store_action: ds.store_action as u16,
+                                clear_value: ds.clear_value,
+                                sample_count: samples,
+                                flags: ds_flags,
+                            };
+                            att_relocs.push((ridx, rdesc.gpu_addr.va));
                         }
                         if let Some((vis_tok, vis_type)) = vis_entry {
                             let vidx = ensure_res(vis_tok, &mut resources, res_index_by_id)?;
@@ -4085,12 +4413,15 @@ impl CommandPlan {
                                 };
                                 s_load == LoadAction::Load as u32
                                     || s_store == StoreAction::Store as u32
+                                    || s_store == StoreAction::StoreAndMultisampleResolve as u32
                             } else {
                                 false
                             };
                             let ds_io = (!is_s8_only
                                 && (pl.depth_stencil.load_action == LoadAction::Load as u16
-                                    || pl.depth_stencil.store_action == StoreAction::Store as u16))
+                                    || pl.depth_stencil.store_action == StoreAction::Store as u16
+                                    || pl.depth_stencil.store_action
+                                        == StoreAction::StoreAndMultisampleResolve as u16))
                                 || s_io;
                             if ds_io
                                 && pl.depth_stencil.layout
@@ -4149,6 +4480,26 @@ impl CommandPlan {
                             };
                             payload.extend_from_slice(st_raw);
                             pay_len += st_raw.len() as u32;
+                        }
+                        if let Some(res_d_att) = resolve_depth_att_pl.as_ref() {
+                            let res_d_raw = unsafe {
+                                core::slice::from_raw_parts(
+                                    (res_d_att as *const NmRenderPassAttachmentDesc).cast::<u8>(),
+                                    core::mem::size_of::<NmRenderPassAttachmentDesc>(),
+                                )
+                            };
+                            payload.extend_from_slice(res_d_raw);
+                            pay_len += res_d_raw.len() as u32;
+                        }
+                        if let Some(res_s_att) = resolve_stencil_att_pl.as_ref() {
+                            let res_s_raw = unsafe {
+                                core::slice::from_raw_parts(
+                                    (res_s_att as *const NmRenderPassAttachmentDesc).cast::<u8>(),
+                                    core::mem::size_of::<NmRenderPassAttachmentDesc>(),
+                                )
+                            };
+                            payload.extend_from_slice(res_s_raw);
+                            pay_len += res_s_raw.len() as u32;
                         }
                     }
                     let cmd_idx = commands.len() as u32;
@@ -7171,6 +7522,11 @@ fn eval_gmem_eligible_for_fusion(
             } else {
                 (ds.load_action as u32, ds.store_action as u32)
             };
+            if s_store == StoreAction::MultisampleResolve as u32
+                || s_store == StoreAction::StoreAndMultisampleResolve as u32
+            {
+                return None;
+            }
             s_load == LoadAction::Load as u32 || s_store == StoreAction::Store as u32
         } else {
             false
@@ -7843,6 +8199,20 @@ fn pass_separate_stencil_for(
         .map(|&(_, att)| att)
 }
 
+#[inline]
+fn pass_stencil_resolve_for(
+    pass_stencil_resolve: &[(u32, NmResourceToken)],
+    pass_id: u32,
+) -> Option<NmResourceToken> {
+    if pass_stencil_resolve.is_empty() {
+        return None;
+    }
+    pass_stencil_resolve
+        .iter()
+        .find(|&&(pid, _)| pid == pass_id)
+        .map(|&(_, tok)| tok)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fuse_legal_intra_cb_gmem_passes(
     ops: &mut Vec<PlannedOp>,
@@ -7856,6 +8226,7 @@ fn fuse_legal_intra_cb_gmem_passes(
     pass_use_resources: &mut BTreeMap<u32, Vec<(NmResourceToken, u32)>>,
     pass_visibility: &[(u32, NmResourceToken, VisibilityResultType)],
     pass_separate_stencil: &[(u32, RenderPassAttachment)],
+    pass_stencil_resolve: &[(u32, NmResourceToken)],
     max_ib_dwords: u32,
     max_ib_bo_refs: u32,
     max_ib_relocs: u32,
@@ -7948,6 +8319,7 @@ fn fuse_legal_intra_cb_gmem_passes(
             || p1_multi_vp
             || pass_visibility_for(pass_visibility, pid1).is_some()
             || pass_separate_stencil_for(pass_separate_stencil, pid1).is_some()
+            || pass_stencil_resolve_for(pass_stencil_resolve, pid1).is_some()
             || eval_gmem_eligible_for_fusion(d1, registry, chip_id, allow_gmem_batch, allow_ubwc_batch, fb1)
                 .is_none()
         {
@@ -8021,6 +8393,7 @@ fn fuse_legal_intra_cb_gmem_passes(
                 || fb2
                 || pass_visibility_for(pass_visibility, pid2).is_some()
                 || pass_separate_stencil_for(pass_separate_stencil, pid2).is_some()
+                || pass_stencil_resolve_for(pass_stencil_resolve, pid2).is_some()
                 || d2.render_mode != RenderMode::Gmem
                 || merged_body_len + 5 + p2_body.len() > max_fused_pass_ops
                 || merged_draws + p2_draws > max_fused_pass_draws

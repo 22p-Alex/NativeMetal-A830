@@ -4391,6 +4391,31 @@ pub extern "C" fn nm_v2_batch_begin_render_pass_mrt_full(
     render_array_length: u32,
     visibility: *const NmV2VisibilityPassDesc,
 ) -> i32 {
+    nm_v2_batch_begin_render_pass_mrt_v2(
+        batch,
+        desc,
+        resolves_8,
+        resolve_mask,
+        separate_stencil,
+        core::ptr::null(),
+        core::ptr::null(),
+        render_array_length,
+        visibility,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_begin_render_pass_mrt_v2(
+    batch: *mut NmV2CommandBatch,
+    desc: *const NmV2RenderPassDesc,
+    resolves_8: *const NmV2RenderAttachmentDesc,
+    resolve_mask: u32,
+    separate_stencil: *const NmV2RenderAttachmentDesc,
+    resolve_depth: *const NmV2RenderAttachmentDesc,
+    resolve_stencil: *const NmV2RenderAttachmentDesc,
+    render_array_length: u32,
+    visibility: *const NmV2VisibilityPassDesc,
+) -> i32 {
     guard_ffi(|| {
         if batch.is_null() || desc.is_null() {
             return NM_V2_ERR_INVALID_ARG;
@@ -4489,6 +4514,36 @@ pub extern "C" fn nm_v2_batch_begin_render_pass_mrt_full(
         if active_colors == 0 && d.has_depth_stencil == 0 {
             return NM_V2_ERR_INVALID_ARG;
         }
+        let depth_res_tok = if !resolve_depth.is_null() {
+            let r = unsafe { *resolve_depth };
+            if r.token_id != 0 {
+                Some(token_from_raw(
+                    r.token_id,
+                    r.token_generation,
+                    r.token_kind,
+                    r.token_flags,
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let stencil_res_tok = if !resolve_stencil.is_null() {
+            let r = unsafe { *resolve_stencil };
+            if r.token_id != 0 {
+                Some(token_from_raw(
+                    r.token_id,
+                    r.token_generation,
+                    r.token_kind,
+                    r.token_flags,
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let depth_stencil_attachment = if d.has_depth_stencil != 0 {
             let ds = d.depth_stencil;
             if ds.token_id == 0 {
@@ -4497,15 +4552,16 @@ pub extern "C" fn nm_v2_batch_begin_render_pass_mrt_full(
             let Some(store_action) = map_store_action_strict(ds.store_action) else {
                 return NM_V2_ERR_UNSUPPORTED;
             };
-            if matches!(
+            let wants_resolve = matches!(
                 store_action,
                 StoreAction::MultisampleResolve | StoreAction::StoreAndMultisampleResolve
-            ) {
+            );
+            if wants_resolve && (samples <= 1 || (depth_res_tok.is_none() && stencil_res_tok.is_none())) {
                 return NM_V2_ERR_UNSUPPORTED;
             }
             Some(RenderPassAttachment {
                 texture: token_from_raw(ds.token_id, ds.token_generation, ds.token_kind, ds.token_flags),
-                resolve_texture: None,
+                resolve_texture: if wants_resolve { depth_res_tok } else { None },
                 load_action: map_load_action(ds.load_action),
                 store_action,
                 clear_value: ds.clear_value,
@@ -4524,19 +4580,56 @@ pub extern "C" fn nm_v2_batch_begin_render_pass_mrt_full(
             let Some(store_action) = map_store_action_strict(st.store_action) else {
                 return NM_V2_ERR_UNSUPPORTED;
             };
-            if matches!(
+            let st_wants_resolve = matches!(
                 store_action,
                 StoreAction::MultisampleResolve | StoreAction::StoreAndMultisampleResolve
-            ) {
+            );
+            if st_wants_resolve && (samples <= 1 || stencil_res_tok.is_none()) {
                 return NM_V2_ERR_UNSUPPORTED;
             }
             Some(RenderPassAttachment {
                 texture: token_from_raw(st.token_id, st.token_generation, st.token_kind, st.token_flags),
-                resolve_texture: None,
+                resolve_texture: if st_wants_resolve { stencil_res_tok } else { None },
                 load_action: map_load_action(st.load_action),
                 store_action,
                 clear_value: st.clear_value,
             })
+        } else {
+            None
+        };
+        let pass_stencil_resolve = if depth_stencil_attachment.is_some() {
+            use native_metal_schema::attachment_flags;
+            let has_explicit_stencil = (d.stencil_flags & attachment_flags::HAS_STENCIL_ACTIONS) != 0
+                || separate_stencil_attachment.is_some();
+            if has_explicit_stencil {
+                let s_store = if (d.stencil_flags & attachment_flags::HAS_STENCIL_ACTIONS) != 0 {
+                    (d.stencil_flags >> attachment_flags::STENCIL_STORE_SHIFT)
+                        & attachment_flags::STENCIL_STORE_MASK
+                } else {
+                    separate_stencil_attachment.unwrap().store_action as u32
+                };
+                let s_wants_resolve = s_store == StoreAction::MultisampleResolve as u32
+                    || s_store == StoreAction::StoreAndMultisampleResolve as u32;
+                if s_wants_resolve {
+                    if samples <= 1 || stencil_res_tok.is_none() {
+                        return NM_V2_ERR_UNSUPPORTED;
+                    }
+                    stencil_res_tok
+                } else {
+                    None
+                }
+            } else {
+                let d_store = depth_stencil_attachment.unwrap().store_action;
+                let d_wants_resolve = matches!(
+                    d_store,
+                    StoreAction::MultisampleResolve | StoreAction::StoreAndMultisampleResolve
+                );
+                if d_wants_resolve && samples > 1 {
+                    stencil_res_tok
+                } else {
+                    None
+                }
+            }
         } else {
             None
         };
@@ -4550,10 +4643,11 @@ pub extern "C" fn nm_v2_batch_begin_render_pass_mrt_full(
                     return NM_V2_ERR_INVALID_ARG;
                 }
             }
-            match p.begin_render_pass_from_parts_full(
+            match p.begin_render_pass_from_parts_v2(
                 &colors[..d.color_count as usize],
                 depth_stencil_attachment,
                 separate_stencil_attachment,
+                pass_stencil_resolve,
                 d.render_width,
                 d.render_height,
                 samples,
@@ -4577,10 +4671,11 @@ pub extern "C" fn nm_v2_batch_begin_render_pass_mrt_full(
                 Err(_) => NM_V2_ERR_PLAN,
             }
         } else {
-            match p.begin_render_pass_from_parts_full(
+            match p.begin_render_pass_from_parts_v2(
                 &colors[..d.color_count as usize],
                 depth_stencil_attachment,
                 separate_stencil_attachment,
+                pass_stencil_resolve,
                 d.render_width,
                 d.render_height,
                 samples,
@@ -4704,6 +4799,15 @@ pub extern "C" fn nm_v2_batch_set_depth_store_action(
     batch: *mut NmV2CommandBatch,
     store_action: u32,
 ) -> i32 {
+    nm_v2_batch_set_depth_store_action_ex(batch, store_action, core::ptr::null())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_set_depth_store_action_ex(
+    batch: *mut NmV2CommandBatch,
+    store_action: u32,
+    resolve_desc: *const NmV2RenderAttachmentDesc,
+) -> i32 {
     guard_ffi(|| {
         if batch.is_null() {
             return NM_V2_ERR_INVALID_ARG;
@@ -4711,11 +4815,26 @@ pub extern "C" fn nm_v2_batch_set_depth_store_action(
         let Some(sa) = map_store_action_strict(store_action) else {
             return NM_V2_ERR_UNSUPPORTED;
         };
+        let resolve_tok = if !resolve_desc.is_null() {
+            let r = unsafe { &*resolve_desc };
+            if r.token_id != 0 {
+                Some(token_from_raw(
+                    r.token_id,
+                    r.token_generation,
+                    r.token_kind,
+                    r.token_flags,
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let b = unsafe { &*batch };
         let Ok(mut p) = b.plan.lock() else {
             return NM_V2_ERR_FAULT;
         };
-        match p.set_depth_store_action(sa) {
+        match p.set_depth_store_action_with_resolve(sa, resolve_tok) {
             Ok(()) => NM_V2_OK,
             Err(metal_plan::PlanError::Emit(native_metal_schema::EmitStatus::UnsupportedFeature)) => NM_V2_ERR_UNSUPPORTED,
             Err(metal_plan::PlanError::Emit(native_metal_schema::EmitStatus::InvalidArgument)) => NM_V2_ERR_INVALID_ARG,
@@ -4729,6 +4848,15 @@ pub extern "C" fn nm_v2_batch_set_stencil_store_action(
     batch: *mut NmV2CommandBatch,
     store_action: u32,
 ) -> i32 {
+    nm_v2_batch_set_stencil_store_action_ex(batch, store_action, core::ptr::null())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_set_stencil_store_action_ex(
+    batch: *mut NmV2CommandBatch,
+    store_action: u32,
+    resolve_desc: *const NmV2RenderAttachmentDesc,
+) -> i32 {
     guard_ffi(|| {
         if batch.is_null() {
             return NM_V2_ERR_INVALID_ARG;
@@ -4736,11 +4864,26 @@ pub extern "C" fn nm_v2_batch_set_stencil_store_action(
         let Some(sa) = map_store_action_strict(store_action) else {
             return NM_V2_ERR_UNSUPPORTED;
         };
+        let resolve_tok = if !resolve_desc.is_null() {
+            let r = unsafe { &*resolve_desc };
+            if r.token_id != 0 {
+                Some(token_from_raw(
+                    r.token_id,
+                    r.token_generation,
+                    r.token_kind,
+                    r.token_flags,
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let b = unsafe { &*batch };
         let Ok(mut p) = b.plan.lock() else {
             return NM_V2_ERR_FAULT;
         };
-        match p.set_stencil_store_action(sa) {
+        match p.set_stencil_store_action_with_resolve(sa, resolve_tok) {
             Ok(()) => NM_V2_OK,
             Err(metal_plan::PlanError::Emit(native_metal_schema::EmitStatus::UnsupportedFeature)) => NM_V2_ERR_UNSUPPORTED,
             Err(metal_plan::PlanError::Emit(native_metal_schema::EmitStatus::InvalidArgument)) => NM_V2_ERR_INVALID_ARG,
@@ -17892,6 +18035,225 @@ mod tests {
             nm_v2_resource_destroy(dev, imp.token_id, imp.token_generation, imp.token_kind, imp.token_flags),
             NM_V2_OK
         );
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn ffi_wave_e5_msaa_depth_stencil_resolve_paths() {
+        let mock = backend_xnu_adreno::transport::MockXnuTransport::default();
+        let backend = XnuAdrenoBackend::new(mock, 1).expect("connect mock backend");
+        let dev = device_create_with_backend(backend);
+        assert!(!dev.is_null());
+
+        let alloc_tex = |fmt: PixelFormat, layout: ImageLayout, w: u32, h: u32, samples: u32| -> NmV2ResourceInfo {
+            let mut info = NmV2ResourceInfo::default();
+            let mut eff = 0u32;
+            let bytes = (w as u64) * (h as u64) * 16 * (samples as u64) + 65536;
+            assert_eq!(
+                nm_v2_resource_alloc_ex(
+                    dev,
+                    ResourceKind::Texture2D as u16,
+                    bytes,
+                    4096,
+                    fmt as u16,
+                    layout as u16,
+                    w,
+                    h,
+                    w * 4 * samples,
+                    0,
+                    ACCESS_READ | ACCESS_WRITE,
+                    &mut eff,
+                    &mut info,
+                ),
+                NM_V2_OK
+            );
+            assert_eq!(nm_v2_resource_set_sample_count(dev, info.token_id, samples), NM_V2_OK);
+            info
+        };
+
+        let make_att = |r: &NmV2ResourceInfo, load: LoadAction, store: StoreAction| NmV2RenderAttachmentDesc {
+            token_id: r.token_id,
+            token_generation: r.token_generation,
+            token_kind: r.token_kind,
+            token_flags: r.token_flags,
+            load_action: load as u32,
+            store_action: store as u32,
+            clear_value: [0; 4],
+        };
+
+        let msaa_c = alloc_tex(PixelFormat::Bgra8Unorm, ImageLayout::Tiled6_3, 128, 128, 4);
+        let res_c = alloc_tex(PixelFormat::Bgra8Unorm, ImageLayout::Linear, 128, 128, 1);
+        let msaa_ds = alloc_tex(PixelFormat::Depth32FloatStencil8, ImageLayout::Tiled6_3, 128, 128, 4);
+        let res_ds = alloc_tex(PixelFormat::Depth32FloatStencil8, ImageLayout::Tiled6_3, 128, 128, 1);
+        let res_ds_lin = alloc_tex(PixelFormat::Depth32FloatStencil8, ImageLayout::Linear, 128, 128, 1);
+        let msaa_s8 = alloc_tex(PixelFormat::Stencil8, ImageLayout::Tiled6_3, 128, 128, 4);
+        let res_s8 = alloc_tex(PixelFormat::Stencil8, ImageLayout::Tiled6_3, 128, 128, 1);
+        let msaa_c_part = alloc_tex(PixelFormat::Bgra8Unorm, ImageLayout::Tiled6_3, 320, 160, 4);
+        let msaa_ds_part = alloc_tex(PixelFormat::Depth32FloatStencil8, ImageLayout::Tiled6_3, 320, 160, 4);
+        let res_ds_part = alloc_tex(PixelFormat::Depth32FloatStencil8, ImageLayout::Tiled6_3, 320, 160, 1);
+
+        let mut vs = NmV2ResourceInfo::default();
+        let mut fs = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev, ResourceKind::ShaderBinary as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut vs,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_alloc(
+                dev, ResourceKind::ShaderBinary as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut fs,
+            ),
+            NM_V2_OK
+        );
+
+        let pso = NmV2RenderPipelineDesc {
+            vs_token_id: vs.token_id,
+            vs_token_generation: vs.token_generation,
+            vs_token_kind: vs.token_kind,
+            vs_token_flags: vs.token_flags,
+            fs_token_id: fs.token_id,
+            fs_token_generation: fs.token_generation,
+            fs_token_kind: fs.token_kind,
+            fs_token_flags: fs.token_flags,
+            sample_count: 4,
+            mrt0_format: PixelFormat::Bgra8Unorm as u32,
+            color_write_mask: 0xF,
+            psize_loc: 255,
+            ..NmV2RenderPipelineDesc::default()
+        };
+
+        // 1. QQ/ANGLE path: 4x D32S8 with depth=DontCare, stencil=MultisampleResolve + color resolve.
+        let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+        let mut rp = NmV2RenderPassDesc::default();
+        rp.render_width = 128;
+        rp.render_height = 128;
+        rp.sample_count = 4;
+        rp.color_count = 1;
+        rp.colors[0] = make_att(&msaa_c, LoadAction::Clear, StoreAction::MultisampleResolve);
+        rp.has_depth_stencil = 1;
+        rp.depth_stencil = make_att(&msaa_ds, LoadAction::Clear, StoreAction::DontCare);
+        rp.stencil_flags = native_metal_schema::attachment_flags::HAS_STENCIL_ACTIONS
+            | ((LoadAction::Clear as u32) << native_metal_schema::attachment_flags::STENCIL_LOAD_SHIFT)
+            | ((StoreAction::MultisampleResolve as u32) << native_metal_schema::attachment_flags::STENCIL_STORE_SHIFT);
+        let res_c_att = make_att(&res_c, LoadAction::DontCare, StoreAction::Store);
+        let res_ds_att = make_att(&res_ds, LoadAction::DontCare, StoreAction::Store);
+        assert_eq!(
+            nm_v2_batch_begin_render_pass_mrt_v2(
+                batch, &rp, &res_c_att, 1, core::ptr::null(), core::ptr::null(), &res_ds_att, 0, core::ptr::null(),
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(nm_v2_batch_bind_render_pipeline(batch, &pso), NM_V2_OK);
+        assert_eq!(nm_v2_batch_draw_primitives(batch, PrimitiveType::TriangleList as u32, 0, 3, 1, 0), NM_V2_OK);
+        assert_eq!(nm_v2_batch_end_render_pass(batch), NM_V2_OK);
+
+        // 2. Combined depth+stencil StoreAndMultisampleResolve via deferred _ex store actions.
+        let mut rp_def = rp;
+        rp_def.colors[0].store_action = StoreAction::DontCare as u32;
+        rp_def.depth_stencil.store_action = StoreAction::DontCare as u32;
+        rp_def.stencil_flags = native_metal_schema::attachment_flags::HAS_STENCIL_ACTIONS
+            | ((LoadAction::Clear as u32) << native_metal_schema::attachment_flags::STENCIL_LOAD_SHIFT)
+            | ((StoreAction::DontCare as u32) << native_metal_schema::attachment_flags::STENCIL_STORE_SHIFT);
+        assert_eq!(
+            nm_v2_batch_begin_render_pass_mrt_v2(
+                batch, &rp_def, core::ptr::null(), 0, core::ptr::null(), core::ptr::null(), core::ptr::null(), 0, core::ptr::null(),
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_batch_set_depth_store_action_ex(batch, StoreAction::StoreAndMultisampleResolve as u32, &res_ds_att),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_batch_set_stencil_store_action_ex(batch, StoreAction::StoreAndMultisampleResolve as u32, &res_ds_att),
+            NM_V2_OK
+        );
+        assert_eq!(nm_v2_batch_bind_render_pipeline(batch, &pso), NM_V2_OK);
+        assert_eq!(nm_v2_batch_draw_primitives(batch, PrimitiveType::TriangleList as u32, 0, 3, 1, 0), NM_V2_OK);
+        assert_eq!(nm_v2_batch_end_render_pass(batch), NM_V2_OK);
+
+        // 3. Standalone Stencil8 4x MSAA resolve.
+        let mut rp_s8 = NmV2RenderPassDesc::default();
+        rp_s8.render_width = 128;
+        rp_s8.render_height = 128;
+        rp_s8.sample_count = 4;
+        rp_s8.color_count = 1;
+        rp_s8.colors[0] = make_att(&msaa_c, LoadAction::Clear, StoreAction::DontCare);
+        rp_s8.has_depth_stencil = 1;
+        rp_s8.depth_stencil = make_att(&msaa_s8, LoadAction::DontCare, StoreAction::DontCare);
+        rp_s8.stencil_flags = native_metal_schema::attachment_flags::HAS_STENCIL_ACTIONS
+            | ((LoadAction::Clear as u32) << native_metal_schema::attachment_flags::STENCIL_LOAD_SHIFT)
+            | ((StoreAction::MultisampleResolve as u32) << native_metal_schema::attachment_flags::STENCIL_STORE_SHIFT);
+        let res_s8_att = make_att(&res_s8, LoadAction::DontCare, StoreAction::Store);
+        assert_eq!(
+            nm_v2_batch_begin_render_pass_mrt_v2(
+                batch, &rp_s8, core::ptr::null(), 0, core::ptr::null(), core::ptr::null(), &res_s8_att, 0, core::ptr::null(),
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(nm_v2_batch_bind_render_pipeline(batch, &pso), NM_V2_OK);
+        assert_eq!(nm_v2_batch_draw_primitives(batch, PrimitiveType::TriangleList as u32, 0, 3, 1, 0), NM_V2_OK);
+        assert_eq!(nm_v2_batch_end_render_pass(batch), NM_V2_OK);
+
+        // 4. Unaligned partial-rect (300x150 into 320x160) 4x MSAA stencil resolve -> must succeed via SYSMEM fallback.
+        let mut rp_part = NmV2RenderPassDesc::default();
+        rp_part.render_width = 300;
+        rp_part.render_height = 150;
+        rp_part.sample_count = 4;
+        rp_part.color_count = 1;
+        rp_part.colors[0] = make_att(&msaa_c_part, LoadAction::Clear, StoreAction::DontCare);
+        rp_part.has_depth_stencil = 1;
+        rp_part.depth_stencil = make_att(&msaa_ds_part, LoadAction::Clear, StoreAction::DontCare);
+        rp_part.stencil_flags = native_metal_schema::attachment_flags::HAS_STENCIL_ACTIONS
+            | ((LoadAction::Clear as u32) << native_metal_schema::attachment_flags::STENCIL_LOAD_SHIFT)
+            | ((StoreAction::MultisampleResolve as u32) << native_metal_schema::attachment_flags::STENCIL_STORE_SHIFT);
+        let res_part_att = make_att(&res_ds_part, LoadAction::DontCare, StoreAction::Store);
+        assert_eq!(
+            nm_v2_batch_begin_render_pass_mrt_v2(
+                batch, &rp_part, core::ptr::null(), 0, core::ptr::null(), core::ptr::null(), &res_part_att, 0, core::ptr::null(),
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(nm_v2_batch_bind_render_pipeline(batch, &pso), NM_V2_OK);
+        assert_eq!(nm_v2_batch_draw_primitives(batch, PrimitiveType::TriangleList as u32, 0, 3, 1, 0), NM_V2_OK);
+        assert_eq!(nm_v2_batch_end_render_pass(batch), NM_V2_OK);
+
+        // 5. Negative: missing target on MultisampleResolve must fail at begin; linear DS resolve target must fail at commit.
+        assert_ne!(
+            nm_v2_batch_begin_render_pass_mrt_v2(
+                batch, &rp, &res_c_att, 1, core::ptr::null(), core::ptr::null(), core::ptr::null(), 0, core::ptr::null(),
+            ),
+            NM_V2_OK
+        );
+
+        let mut fence = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
+        assert!(fence > 0);
+        assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
+        nm_v2_batch_destroy(batch);
+
+        let mut bad_batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut bad_batch), NM_V2_OK);
+        let res_lin_att = make_att(&res_ds_lin, LoadAction::DontCare, StoreAction::Store);
+        assert_eq!(
+            nm_v2_batch_begin_render_pass_mrt_v2(
+                bad_batch, &rp, &res_c_att, 1, core::ptr::null(), core::ptr::null(), &res_lin_att, 0, core::ptr::null(),
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(nm_v2_batch_end_render_pass(bad_batch), NM_V2_OK);
+        let mut bad_fence = 0u64;
+        assert_ne!(nm_v2_batch_commit(dev, bad_batch, &mut bad_fence), NM_V2_OK);
+        nm_v2_batch_destroy(bad_batch);
+
+        for r in [fs, vs, res_ds_part, msaa_ds_part, msaa_c_part, res_s8, msaa_s8, res_ds_lin, res_ds, msaa_ds, res_c, msaa_c] {
+            assert_eq!(
+                nm_v2_resource_destroy(dev, r.token_id, r.token_generation, r.token_kind, r.token_flags),
+                NM_V2_OK
+            );
+        }
         nm_v2_device_destroy(dev);
     }
 }

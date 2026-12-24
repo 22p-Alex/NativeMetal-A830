@@ -1930,6 +1930,260 @@ NmEmitStatus emit_sysmem_msaa_resolve(IbWriter &writer,
     return writer.emit_a740_barrier(true, true, true);
 }
 
+NmEmitStatus emit_sysmem_msaa_ds_resolve(IbWriter &writer,
+                                         const NmRenderPassAttachmentDesc &src_msaa,
+                                         const NmRenderPassAttachmentDesc &dst_1x,
+                                         uint32_t render_w,
+                                         uint32_t render_h,
+                                         uint32_t sample_count,
+                                         bool is_stencil,
+                                         uint32_t d24s8_mask) {
+    if (sample_count <= 1u || render_w == 0u || render_h == 0u ||
+        src_msaa.width < render_w || src_msaa.height < render_h ||
+        dst_1x.width < render_w || dst_1x.height < render_h) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    if (src_msaa.layout == NM_LAYOUT_LINEAR || dst_1x.layout == NM_LAYOUT_LINEAR) {
+        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+    }
+
+    enum a6xx_format hw_fmt = FMT6_NONE;
+    enum a6xx_2d_ifmt ifmt = R2D_FLOAT32;
+    auto ifmt_type = OUTPUT_IFMT_2D_FLOAT;
+    uint32_t write_mask = 0xFu;
+    bool allow_ubwc = false;
+    bool use_d32s8_stencil_plane = false;
+
+    if (src_msaa.pixel_format == NM_FMT_DEPTH24_STENCIL8 ||
+        dst_1x.pixel_format == NM_FMT_DEPTH24_STENCIL8) {
+        if (src_msaa.pixel_format != NM_FMT_DEPTH24_STENCIL8 ||
+            dst_1x.pixel_format != NM_FMT_DEPTH24_STENCIL8) {
+            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+        }
+        hw_fmt = FMT6_Z24_UNORM_S8_UINT_AS_R8G8B8A8;
+        ifmt = R2D_FLOAT32;
+        ifmt_type = OUTPUT_IFMT_2D_FLOAT;
+        write_mask = d24s8_mask & 0xFu;
+        if (write_mask == 0u) return NM_EMIT_ERR_INVALID_ARGUMENT;
+    } else if (is_stencil) {
+        const bool src_ok =
+            (src_msaa.pixel_format == NM_FMT_STENCIL8 ||
+             src_msaa.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
+        const bool dst_ok =
+            (dst_1x.pixel_format == NM_FMT_STENCIL8 ||
+             dst_1x.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
+        if (!src_ok || !dst_ok) {
+            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+        }
+        hw_fmt = FMT6_8_UINT;
+        ifmt = R2D_INT8;
+        ifmt_type = OUTPUT_IFMT_2D_UINT;
+        use_d32s8_stencil_plane = true;
+    } else {
+        if (src_msaa.pixel_format == NM_FMT_DEPTH16_UNORM &&
+            dst_1x.pixel_format == NM_FMT_DEPTH16_UNORM) {
+            hw_fmt = FMT6_16_UNORM;
+            allow_ubwc = true;
+        } else if ((src_msaa.pixel_format == NM_FMT_DEPTH32_FLOAT ||
+                    src_msaa.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) &&
+                   (dst_1x.pixel_format == NM_FMT_DEPTH32_FLOAT ||
+                    dst_1x.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8)) {
+            hw_fmt = FMT6_32_FLOAT;
+            allow_ubwc = true;
+        } else {
+            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+        }
+        ifmt = R2D_FLOAT32;
+        ifmt_type = OUTPUT_IFMT_2D_FLOAT;
+    }
+
+    const bool src_ubwc = (src_msaa.layout == NM_LAYOUT_UBWC_4);
+    const bool dst_ubwc = (dst_1x.layout == NM_LAYOUT_UBWC_4);
+    if ((src_ubwc && (!allow_ubwc || src_msaa.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8)) ||
+        (dst_ubwc && (!allow_ubwc || dst_1x.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8))) {
+        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+    }
+
+    NmA740Ubwc4Layout src_ubwc_layout{};
+    NmA740Ubwc4Layout dst_ubwc_layout{};
+    uint64_t src_pixel_va = src_msaa.va;
+    uint32_t src_pitch_bytes = src_msaa.stride_bytes;
+    uint64_t dst_pixel_va = dst_1x.va;
+    uint32_t dst_pitch_bytes = dst_1x.stride_bytes;
+
+    if (src_ubwc) {
+        NmEmitStatus ust = nm_a740_validate_ubwc4_surface(
+            src_msaa.va, src_msaa.size_bytes, 1u,
+            src_msaa.width, src_msaa.height, src_msaa.stride_bytes,
+            src_msaa.pixel_format, sample_count, 1u, 1u, &src_ubwc_layout);
+        if (ust != NM_EMIT_OK) return ust;
+        src_pixel_va = src_msaa.va + src_ubwc_layout.pixel_offset;
+    } else if (src_msaa.layout == NM_LAYOUT_TILED_6_3) {
+        NmA740Tiled63Layout src_tiled{};
+        NmEmitStatus tst = nm_a740_validate_tiled63_surface(
+            src_msaa.va, src_msaa.size_bytes, 1u,
+            src_msaa.width, src_msaa.height, src_msaa.stride_bytes,
+            src_msaa.pixel_format, sample_count, 1u, &src_tiled);
+        if (tst != NM_EMIT_OK) return tst;
+        if (use_d32s8_stencil_plane && src_msaa.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+            uint64_t st_off = 0ULL;
+            NmA740Tiled63Layout st_layout{};
+            NmEmitStatus sst = nm_a740_compute_d32s8_stencil_plane(
+                src_msaa.width, src_msaa.height, src_msaa.stride_bytes, sample_count, &st_off, &st_layout);
+            if (sst != NM_EMIT_OK) return sst;
+            src_pixel_va = src_msaa.va + st_off;
+            src_pitch_bytes = st_layout.pixel_pitch;
+        } else {
+            src_pitch_bytes = src_tiled.pixel_pitch;
+        }
+    } else {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+
+    if (dst_ubwc) {
+        NmEmitStatus ust = nm_a740_validate_ubwc4_surface(
+            dst_1x.va, dst_1x.size_bytes, 1u,
+            dst_1x.width, dst_1x.height, dst_1x.stride_bytes,
+            dst_1x.pixel_format, 1u, 1u, 1u, &dst_ubwc_layout);
+        if (ust != NM_EMIT_OK) return ust;
+        dst_pixel_va = dst_1x.va + dst_ubwc_layout.pixel_offset;
+    } else if (dst_1x.layout == NM_LAYOUT_TILED_6_3) {
+        NmA740Tiled63Layout dst_tiled{};
+        NmEmitStatus tst = nm_a740_validate_tiled63_surface(
+            dst_1x.va, dst_1x.size_bytes, 1u,
+            dst_1x.width, dst_1x.height, dst_1x.stride_bytes,
+            dst_1x.pixel_format, 1u, 1u, &dst_tiled);
+        if (tst != NM_EMIT_OK) return tst;
+        if (use_d32s8_stencil_plane && dst_1x.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+            uint64_t st_off = 0ULL;
+            NmA740Tiled63Layout st_layout{};
+            NmEmitStatus sst = nm_a740_compute_d32s8_stencil_plane(
+                dst_1x.width, dst_1x.height, dst_1x.stride_bytes, 1u, &st_off, &st_layout);
+            if (sst != NM_EMIT_OK) return sst;
+            dst_pixel_va = dst_1x.va + st_off;
+            dst_pitch_bytes = st_layout.pixel_pitch;
+        } else {
+            dst_pitch_bytes = dst_tiled.pixel_pitch;
+        }
+    } else {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+
+    bool dummy_dis = false;
+    const auto hw_src_samples = map_samples(sample_count, dummy_dis);
+    const uint32_t m_blit = pack_marker(RM6_BLIT2DSCALE);
+    NmEmitStatus st = writer.emit_pkt7(CP_SET_MARKER, &m_blit, 1);
+    if (st != NM_EMIT_OK) return st;
+
+    st = writer.emit_reg32(A6XX_RB_A2D_PIXEL_CNTL(.pixel_op = PIXEL_OP_DISABLED));
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(A6XX_RB_A2D_BLT_CNTL(
+        .rotate = ROTATE_0, .color_format = hw_fmt, .mask = write_mask,
+        .ifmt = ifmt, .raster_mode = TYPE_TILED));
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(GRAS_A2D_BLT_CNTL(
+        NM_PM4_CHIP, .rotate = ROTATE_0, .color_format = hw_fmt, .mask = write_mask,
+        .ifmt = ifmt, .raster_mode = TYPE_TILED));
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(TPL1_A2D_BLT_CNTL(NM_PM4_CHIP, .type = A6XX_TEX_2D, .start_offset_texels = 0));
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(SP_A2D_OUTPUT_INFO(
+        NM_PM4_CHIP,
+        .half_precision = false,
+        .ifmt_type = ifmt_type,
+        .color_format = a2d_sp_fmt(hw_fmt),
+        .srgb = false,
+        .mask = write_mask));
+    if (st != NM_EMIT_OK) return st;
+
+    const auto src_info = TPL1_A2D_SRC_TEXTURE_INFO(
+        NM_PM4_CHIP,
+        .color_format = a2d_src_fmt(hw_fmt),
+        .tile_mode = TILE6_3,
+        .color_swap = WZYX,
+        .flags = src_ubwc,
+        .srgb = false,
+        .samples = hw_src_samples,
+        .samples_average = false,
+        .unk20 = true,
+        .unk22 = true,
+    );
+    const auto src_size = TPL1_A2D_SRC_TEXTURE_SIZE(NM_PM4_CHIP, .width = src_msaa.width, .height = src_msaa.height);
+    const auto src_pitch = TPL1_A2D_SRC_TEXTURE_PITCH(NM_PM4_CHIP, .pitch = src_pitch_bytes);
+    const uint32_t src_regs[5] = {
+        static_cast<uint32_t>(src_info.value),
+        static_cast<uint32_t>(src_size.value),
+        static_cast<uint32_t>(src_pixel_va & 0xFFFFFFFFu),
+        static_cast<uint32_t>((src_pixel_va >> 32) & 0xFFFFFFFFu),
+        static_cast<uint32_t>(src_pitch.value),
+    };
+    st = writer.emit_pkt4(src_info.reg, src_regs, 5);
+    if (st != NM_EMIT_OK) return st;
+
+    const uint32_t src_flag_reg = __TPL1_A2D_SRC_TEXTURE_FLAG_BASE<NM_PM4_CHIP>({}).reg;
+    const uint32_t src_flag_words[3] = {
+        src_ubwc ? static_cast<uint32_t>(src_msaa.va & 0xFFFFFFFFu) : 0u,
+        src_ubwc ? static_cast<uint32_t>((src_msaa.va >> 32) & 0xFFFFFFFFu) : 0u,
+        src_ubwc ? src_ubwc_layout.flag_pitch_reg_val : 0u,
+    };
+    st = writer.emit_pkt4(src_flag_reg, src_flag_words, 3);
+    if (st != NM_EMIT_OK) return st;
+
+    const auto dst_info = A6XX_RB_A2D_DEST_BUFFER_INFO(
+        .color_format = hw_fmt,
+        .tile_mode = TILE6_3,
+        .color_swap = WZYX,
+        .flags = dst_ubwc,
+        .srgb = false,
+        .samples = MSAA_ONE,
+    );
+    const auto dst_pitch = A6XX_RB_A2D_DEST_BUFFER_PITCH(.rb_a2d_dest_buffer_pitch = dst_pitch_bytes);
+    const uint32_t dst_regs[4] = {
+        static_cast<uint32_t>(dst_info.value),
+        static_cast<uint32_t>(dst_pixel_va & 0xFFFFFFFFu),
+        static_cast<uint32_t>((dst_pixel_va >> 32) & 0xFFFFFFFFu),
+        static_cast<uint32_t>(dst_pitch.value),
+    };
+    st = writer.emit_pkt4(dst_info.reg, dst_regs, 4);
+    if (st != NM_EMIT_OK) return st;
+
+    const uint32_t dst_flag_words[3] = {
+        dst_ubwc ? static_cast<uint32_t>(dst_1x.va & 0xFFFFFFFFu) : 0u,
+        dst_ubwc ? static_cast<uint32_t>((dst_1x.va >> 32) & 0xFFFFFFFFu) : 0u,
+        dst_ubwc ? dst_ubwc_layout.flag_pitch_reg_val : 0u,
+    };
+    st = writer.emit_pkt4(REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, dst_flag_words, 3);
+    if (st != NM_EMIT_OK) return st;
+
+    const auto tl = GRAS_A2D_DEST_TL(NM_PM4_CHIP, .x = 0, .y = 0);
+    const auto br = GRAS_A2D_DEST_BR(NM_PM4_CHIP, .x = render_w - 1u, .y = render_h - 1u);
+    const uint32_t rect[2] = {static_cast<uint32_t>(tl.value), static_cast<uint32_t>(br.value)};
+    st = writer.emit_pkt4(tl.reg, rect, 2);
+    if (st != NM_EMIT_OK) return st;
+
+    const auto sx0 = GRAS_A2D_SRC_XMIN(NM_PM4_CHIP, .gras_a2d_src_xmin = 0);
+    const uint32_t src_win[4] = {
+        0u,
+        static_cast<uint32_t>((render_w - 1u) << 8),
+        0u,
+        static_cast<uint32_t>((render_h - 1u) << 8),
+    };
+    st = writer.emit_pkt4(sx0.reg, src_win, 4);
+    if (st != NM_EMIT_OK) return st;
+
+    const auto sc_tl = GRAS_A2D_SCISSOR_TL(NM_PM4_CHIP, .x = 0, .y = 0);
+    const auto sc_br = GRAS_A2D_SCISSOR_BR(NM_PM4_CHIP, .x = render_w - 1u, .y = render_h - 1u);
+    const uint32_t scissor[2] = {static_cast<uint32_t>(sc_tl.value), static_cast<uint32_t>(sc_br.value)};
+    st = writer.emit_pkt4(sc_tl.reg, scissor, 2);
+    if (st != NM_EMIT_OK) return st;
+
+    const uint32_t blit_w = static_cast<uint32_t>(CP_BLIT_0(.op = BLIT_OP_SCALE).value);
+    st = writer.emit_pkt7(CP_BLIT, &blit_w, 1);
+    if (st != NM_EMIT_OK) return st;
+
+    return writer.emit_a740_barrier(true, true, true);
+}
+
 namespace {
 
 NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPipelinePayload &pl,

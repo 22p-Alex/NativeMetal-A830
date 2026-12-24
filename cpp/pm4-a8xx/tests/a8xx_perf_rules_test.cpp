@@ -787,6 +787,339 @@ void test_packed_msaa_clear() {
     }
 }
 
+void test_msaa_depth_stencil_resolve() {
+    constexpr uint64_t kResDepthVa = 0x50000000ULL;
+    constexpr uint64_t kResStencilVa = 0x52000000ULL;
+
+    auto make_ds_resolve_batch = [&](uint32_t mode, uint32_t w, uint32_t h, uint32_t tw, uint32_t th,
+                                     uint32_t samples, uint16_t ds_fmt, uint32_t depth_store, uint32_t stencil_store,
+                                     bool has_res_depth, bool has_res_stencil,
+                                     const ScissorRect *sc = nullptr) -> std::vector<uint8_t> {
+        Pipe p = blend_pipe();
+        p.pl.sample_count = samples;
+        p.pl.blend_enable = 0;
+        p.mrt.mrts[0].blend_enable = 0;
+
+        NmA740Tiled63Layout cl{};
+        CHECK(nm_a740_compute_tiled63_layout(tw, th, NM_FMT_BGRA8_UNORM, samples, 1, &cl) == NM_EMIT_OK, "color layout");
+        NmA740Tiled63Layout dl{};
+        CHECK(nm_a740_compute_tiled63_layout(tw, th, ds_fmt, samples, 1, &dl) == NM_EMIT_OK, "ds msaa layout");
+        NmA740Tiled63Layout rdl{};
+        CHECK(nm_a740_compute_tiled63_layout(tw, th, ds_fmt, 1, 1, &rdl) == NM_EMIT_OK, "ds 1x resolve layout");
+
+        std::vector<NmResourceDescriptor> ress = {
+            make_res(1, NM_RES_TEXTURE_2D, kColorVa, cl.total_bo_bytes, NM_FMT_BGRA8_UNORM, tw, th, cl.pixel_pitch),
+            make_res(4, NM_RES_TEXTURE_2D, kDepthVa, dl.total_bo_bytes, ds_fmt, tw, th, dl.pixel_pitch),
+        };
+        ress[0].layout = NM_LAYOUT_TILED_6_3;
+        ress[1].layout = NM_LAYOUT_TILED_6_3;
+        uint32_t pass_res_count = 2;
+        if (has_res_depth) {
+            ress.push_back(make_res(5, NM_RES_TEXTURE_2D, kResDepthVa, rdl.total_bo_bytes, ds_fmt, tw, th, rdl.pixel_pitch));
+            ress.back().layout = NM_LAYOUT_TILED_6_3;
+            ++pass_res_count;
+        }
+        if (has_res_stencil) {
+            ress.push_back(make_res(6, NM_RES_TEXTURE_2D, kResStencilVa, rdl.total_bo_bytes, ds_fmt, tw, th, rdl.pixel_pitch));
+            ress.back().layout = NM_LAYOUT_TILED_6_3;
+            ++pass_res_count;
+        }
+        const uint32_t vs_res = static_cast<uint32_t>(ress.size());
+        ress.push_back(make_res(2, NM_RES_SHADER_BINARY, kVsVa, 4096));
+        ress.push_back(make_res(3, NM_RES_SHADER_BINARY, kFsVa, 4096));
+
+        std::vector<uint8_t> payload;
+        auto push = [&](const void *v, size_t n) -> uint32_t {
+            const uint32_t off = static_cast<uint32_t>(payload.size());
+            payload.resize(off + n);
+            std::memcpy(payload.data() + off, v, n);
+            return off;
+        };
+
+        NmRenderPassBeginPayload rp{};
+        rp.render_mode = mode;
+        rp.color_count = 1;
+        rp.sample_count = samples;
+        rp.render_width = w;
+        rp.render_height = h;
+        rp.colors[0].va = kColorVa;
+        rp.colors[0].size_bytes = cl.total_bo_bytes;
+        rp.colors[0].width = tw;
+        rp.colors[0].height = th;
+        rp.colors[0].stride_bytes = cl.pixel_pitch;
+        rp.colors[0].array_pitch_bytes = cl.layer_size;
+        rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+        rp.colors[0].layout = NM_LAYOUT_TILED_6_3;
+        rp.colors[0].sample_count = samples;
+        rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action = NM_STORE_ACTION_DONT_CARE;
+
+        rp.has_depth_stencil = 1;
+        rp.depth_stencil.va = kDepthVa;
+        rp.depth_stencil.size_bytes = dl.total_bo_bytes;
+        rp.depth_stencil.width = tw;
+        rp.depth_stencil.height = th;
+        rp.depth_stencil.stride_bytes = dl.pixel_pitch;
+        rp.depth_stencil.array_pitch_bytes = dl.layer_size;
+        rp.depth_stencil.pixel_format = ds_fmt;
+        rp.depth_stencil.layout = NM_LAYOUT_TILED_6_3;
+        rp.depth_stencil.sample_count = samples;
+        rp.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
+        rp.depth_stencil.store_action = depth_store;
+        rp.depth_stencil.clear_value[0] = 0x3F800000u;
+        rp.depth_stencil.flags = NM_ATT_FLAG_HAS_STENCIL_ACTIONS
+            | ((static_cast<uint32_t>(NM_LOAD_ACTION_CLEAR) & NM_ATT_FLAG_STENCIL_LOAD_MASK) << NM_ATT_FLAG_STENCIL_LOAD_SHIFT)
+            | ((stencil_store & NM_ATT_FLAG_STENCIL_STORE_MASK) << NM_ATT_FLAG_STENCIL_STORE_SHIFT)
+            | (has_res_depth ? NM_ATT_FLAG_HAS_RESOLVE_TARGET : 0u)
+            | (has_res_stencil ? NM_ATT_FLAG_HAS_STENCIL_RESOLVE_TARGET : 0u);
+        rp.stencil_clear_value = 0x5Au;
+
+        const uint32_t rp_off = push(&rp, sizeof(rp));
+        auto make_res_att = [&](uint64_t va) {
+            NmRenderPassAttachmentDesc a{};
+            a.va = va;
+            a.size_bytes = rdl.total_bo_bytes;
+            a.width = tw;
+            a.height = th;
+            a.stride_bytes = rdl.pixel_pitch;
+            a.array_pitch_bytes = rdl.layer_size;
+            a.pixel_format = ds_fmt;
+            a.layout = NM_LAYOUT_TILED_6_3;
+            a.sample_count = 1;
+            a.load_action = NM_LOAD_ACTION_DONT_CARE;
+            a.store_action = NM_STORE_ACTION_STORE;
+            return a;
+        };
+        if (has_res_depth) {
+            const auto rd = make_res_att(kResDepthVa);
+            push(&rd, sizeof(rd));
+        }
+        if (has_res_stencil) {
+            const auto rs = make_res_att(kResStencilVa);
+            push(&rs, sizeof(rs));
+        }
+        const uint32_t rp_bytes = static_cast<uint32_t>(payload.size()) - rp_off;
+
+        const uint32_t pipe_off = push(&p.pl, sizeof(p.pl));
+        push(&p.mrt, sizeof(p.mrt));
+        push(&p.link, sizeof(p.link));
+        push(&p.ext2, sizeof(p.ext2));
+        const uint32_t pipe_bytes = static_cast<uint32_t>(payload.size()) - pipe_off;
+
+        NmViewportScissorPayload vp{};
+        vp.width = static_cast<float>(w);
+        vp.height = static_cast<float>(h);
+        vp.zfar = 1.0f;
+        vp.scissor_x = sc ? sc->x : 0u;
+        vp.scissor_y = sc ? sc->y : 0u;
+        vp.scissor_w = sc ? sc->w : w;
+        vp.scissor_h = sc ? sc->h : h;
+        vp.viewport_count = 1;
+        vp.guardband_horz = 511;
+        vp.guardband_vert = 511;
+        const uint32_t vp_off = push(&vp, sizeof(vp));
+
+        NmDepthStencilPayload dss{};
+        dss.depth_test_enable = 1;
+        dss.depth_write_enable = 1;
+        dss.depth_compare_func = NM_COMPARE_LESS;
+        dss.stencil_enable = 1;
+        dss.stencil_front_word = (1u << 16) | NM_COMPARE_EQUAL | (2u << 8);
+        dss.stencil_back_word = dss.stencil_front_word;
+        dss.stencil_read_write_mask = 0xFFFFFFFFu;
+        dss.stencil_ref = 0x5A5Au;
+        const uint32_t dss_off = push(&dss, sizeof(dss));
+
+        std::vector<NmCommandRecord> cmds;
+        std::vector<NmRelocEntry> rels;
+        {
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_BEGIN_PASS;
+            c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            c.pass_id = 1;
+            c.resource_start = 0;
+            c.resource_count = pass_res_count;
+            c.payload_offset = rp_off;
+            c.payload_bytes = rp_bytes;
+            c.inline_args[0] = 1;
+            c.inline_args[1] = 1;
+            cmds.push_back(c);
+            rels.push_back(NmRelocEntry{0, 0, 0, kColorVa, 2, 0});
+            rels.push_back(NmRelocEntry{0, 1, 0, kDepthVa, 2, 0});
+        }
+        {
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_BIND_RENDER_PIPELINE;
+            c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            c.pass_id = 1;
+            c.resource_start = vs_res;
+            c.resource_count = 2;
+            c.payload_offset = pipe_off;
+            c.payload_bytes = pipe_bytes;
+            cmds.push_back(c);
+        }
+        {
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_SET_VIEWPORT_SCISSOR;
+            c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            c.pass_id = 1;
+            c.payload_offset = vp_off;
+            c.payload_bytes = sizeof(vp);
+            cmds.push_back(c);
+        }
+        {
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_SET_DEPTH_STENCIL_STATE;
+            c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            c.pass_id = 1;
+            c.payload_offset = dss_off;
+            c.payload_bytes = sizeof(dss);
+            cmds.push_back(c);
+        }
+        {
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_DRAW_PRIMITIVES;
+            c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+            c.pass_id = 1;
+            c.inline_args[0] = NM_PRIM_TRIANGLE_STRIP;
+            c.inline_args[1] = 0ULL | (4ULL << 32);
+            c.inline_args[2] = 1ULL;
+            cmds.push_back(c);
+        }
+        {
+            NmCommandRecord c{};
+            c.opcode = NM_CMD_END_PASS;
+            c.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            c.pass_id = 1;
+            c.inline_args[0] = 1;
+            cmds.push_back(c);
+        }
+        return build_batch(cmds, ress, rels, payload);
+    };
+
+    const auto op_store_d = A6XX_RB_RESOLVE_OPERATION(.type = BLIT_EVENT_STORE, .sample_0 = true, .depth = true, .buffer_id = 8);
+    const auto op_store_s = A6XX_RB_RESOLVE_OPERATION(.type = BLIT_EVENT_STORE, .sample_0 = true, .depth = true, .buffer_id = 9);
+
+    // 1. QQ/ANGLE case on A830 GMEM: 4x D32S8, depth=DontCare, stencil=MultisampleResolve.
+    {
+        nm_pm4_a8xx_reset_pass_emit_stats();
+        std::vector<uint32_t> words;
+        const auto batch = make_ds_resolve_batch(
+            NM_RENDER_MODE_GMEM, 128, 128, 128, 128, 4, NM_FMT_DEPTH32_FLOAT_STENCIL8,
+            NM_STORE_ACTION_DONT_CARE, NM_STORE_ACTION_MULTISAMPLE_RESOLVE, false, true);
+        const NmEmitStatus st = emit(NM_ADRENO830_CHIP_ID, true, batch, &words);
+        CHECK(st == NM_EMIT_OK, "A830 GMEM 4x D32S8 stencil resolve failed rc=%d [%s]", int(st), nm_pm4_a8xx_last_error_detail());
+        NmPm4PassEmitStats ps{};
+        nm_pm4_a8xx_get_pass_emit_stats(&ps);
+        CHECK(ps.gmem_emitted == 1u && ps.sysmem_emitted == 0u,
+              "A830 GMEM 4x D32S8 stencil resolve should stay in GMEM (gmem=%llu sysmem=%llu)",
+              (unsigned long long)ps.gmem_emitted, (unsigned long long)ps.sysmem_emitted);
+        unsigned store_s_cnt = 0, store_d_cnt = 0;
+        for (const auto &[reg, val] : reg_writes(words)) {
+            if (reg == op_store_s.reg && val == op_store_s.value) ++store_s_cnt;
+            if (reg == op_store_d.reg && val == op_store_d.value) ++store_d_cnt;
+        }
+        CHECK(store_s_cnt >= 1u && store_d_cnt == 0u,
+              "A830 GMEM stencil-only resolve expected buffer_id=9 store>=1 and buffer_id=8 store==0, got s=%u d=%u",
+              store_s_cnt, store_d_cnt);
+    }
+
+    // 2. A830 GMEM 4x D32S8 StoreAndMultisampleResolve on BOTH depth and stencil -> Group 1 + CCU_END_RESOLVE_GROUP + Group 2.
+    {
+        nm_pm4_a8xx_reset_pass_emit_stats();
+        std::vector<uint32_t> words;
+        const auto batch = make_ds_resolve_batch(
+            NM_RENDER_MODE_GMEM, 128, 128, 128, 128, 4, NM_FMT_DEPTH32_FLOAT_STENCIL8,
+            NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE, NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE, true, true);
+        const NmEmitStatus st = emit(NM_ADRENO830_CHIP_ID, true, batch, &words);
+        CHECK(st == NM_EMIT_OK, "A830 GMEM StoreAndMultisampleResolve failed rc=%d [%s]", int(st), nm_pm4_a8xx_last_error_detail());
+        NmPm4PassEmitStats ps{};
+        nm_pm4_a8xx_get_pass_emit_stats(&ps);
+        CHECK(ps.gmem_emitted == 1u && ps.sysmem_emitted == 0u, "StoreAndMultisampleResolve should use GMEM");
+        unsigned store_d_cnt = 0, store_s_cnt = 0, end_group_cnt = 0;
+        for (const auto &[reg, val] : reg_writes(words)) {
+            if (reg == op_store_d.reg && val == op_store_d.value) ++store_d_cnt;
+            if (reg == op_store_s.reg && val == op_store_s.value) ++store_s_cnt;
+        }
+        for (const Op &op : decode_pkt7(words)) {
+            if (op.opcode == CP_EVENT_WRITE7 && op.event == CCU_END_RESOLVE_GROUP) ++end_group_cnt;
+        }
+        CHECK(store_d_cnt >= 2u && store_s_cnt >= 2u && end_group_cnt >= 2u,
+              "StoreAndMultisampleResolve expected >=2 depth stores, >=2 stencil stores, >=2 CCU_END_RESOLVE_GROUP, got d=%u s=%u g=%u",
+              store_d_cnt, store_s_cnt, end_group_cnt);
+    }
+
+    // 3. A830 SYSMEM forced 4x D32S8 combined depth+stencil resolve -> emits A2D RM6_BLIT2DSCALE blits with Sample0.
+    {
+        nm_pm4_a8xx_reset_pass_emit_stats();
+        std::vector<uint32_t> words;
+        const auto batch = make_ds_resolve_batch(
+            NM_RENDER_MODE_SYSMEM, 128, 128, 128, 128, 4, NM_FMT_DEPTH32_FLOAT_STENCIL8,
+            NM_STORE_ACTION_MULTISAMPLE_RESOLVE, NM_STORE_ACTION_MULTISAMPLE_RESOLVE, true, true);
+        const NmEmitStatus st = emit(NM_ADRENO830_CHIP_ID, true, batch, &words);
+        CHECK(st == NM_EMIT_OK, "A830 SYSMEM 4x D32S8 depth+stencil resolve failed rc=%d [%s]", int(st), nm_pm4_a8xx_last_error_detail());
+        NmPm4PassEmitStats ps{};
+        nm_pm4_a8xx_get_pass_emit_stats(&ps);
+        CHECK(ps.sysmem_emitted == 1u && ps.gmem_emitted == 0u, "SYSMEM DS resolve must emit SYSMEM");
+        bool saw_res_depth_va = false, saw_res_stencil_va = false;
+        NmA740Tiled63Layout rdl{}, stl{};
+        uint64_t st_off = 0;
+        CHECK(nm_a740_compute_tiled63_layout(128, 128, NM_FMT_DEPTH32_FLOAT_STENCIL8, 1, 1, &rdl) == NM_EMIT_OK, "rdl");
+        CHECK(nm_a740_compute_d32s8_stencil_plane(128, 128, rdl.pixel_pitch, 1, &st_off, &stl) == NM_EMIT_OK, "stl");
+        const uint64_t expected_stencil_va = kResStencilVa + st_off;
+        for (const auto &[reg, val] : reg_writes(words)) {
+            if (val == static_cast<uint32_t>(kResDepthVa)) saw_res_depth_va = true;
+            if (val == static_cast<uint32_t>(expected_stencil_va)) saw_res_stencil_va = true;
+        }
+        CHECK(saw_res_depth_va && saw_res_stencil_va,
+              "SYSMEM DS resolve must program both depth resolve VA and D32S8 stencil plane resolve VA (d=%d s=%d)",
+              int(saw_res_depth_va), int(saw_res_stencil_va));
+    }
+
+    // 4. Unaligned partial-rect (300x150 into 320x160) 4x D32S8 resolve asked for GMEM -> must fall back to SYSMEM.
+    {
+        nm_pm4_a8xx_reset_pass_emit_stats();
+        std::vector<uint32_t> words;
+        const auto batch = make_ds_resolve_batch(
+            NM_RENDER_MODE_GMEM, 300, 150, 320, 160, 4, NM_FMT_DEPTH32_FLOAT_STENCIL8,
+            NM_STORE_ACTION_DONT_CARE, NM_STORE_ACTION_MULTISAMPLE_RESOLVE, false, true);
+        const NmEmitStatus st = emit(NM_ADRENO830_CHIP_ID, true, batch, &words);
+        CHECK(st == NM_EMIT_OK, "A830 partial-rect DS resolve fallback failed rc=%d [%s]", int(st), nm_pm4_a8xx_last_error_detail());
+        NmPm4PassEmitStats ps{};
+        nm_pm4_a8xx_get_pass_emit_stats(&ps);
+        CHECK(ps.gmem_emitted == 0u && ps.sysmem_emitted == 1u,
+              "Unaligned partial-rect DS resolve must fall back to SYSMEM (gmem=%llu sysmem=%llu)",
+              (unsigned long long)ps.gmem_emitted, (unsigned long long)ps.sysmem_emitted);
+    }
+
+    // 5. Packed D24S8 single-aspect stencil resolve asked for GMEM -> must fall back to SYSMEM (write_mask=0x8).
+    {
+        nm_pm4_a8xx_reset_pass_emit_stats();
+        std::vector<uint32_t> words;
+        const auto batch = make_ds_resolve_batch(
+            NM_RENDER_MODE_GMEM, 128, 128, 128, 128, 4, NM_FMT_DEPTH24_STENCIL8,
+            NM_STORE_ACTION_DONT_CARE, NM_STORE_ACTION_MULTISAMPLE_RESOLVE, false, true);
+        const NmEmitStatus st = emit(NM_ADRENO830_CHIP_ID, true, batch, &words);
+        CHECK(st == NM_EMIT_OK, "A830 packed D24S8 single-aspect stencil resolve failed rc=%d [%s]", int(st), nm_pm4_a8xx_last_error_detail());
+        NmPm4PassEmitStats ps{};
+        nm_pm4_a8xx_get_pass_emit_stats(&ps);
+        CHECK(ps.gmem_emitted == 0u && ps.sysmem_emitted == 1u,
+              "Packed D24S8 single-aspect stencil resolve must fall back to SYSMEM (gmem=%llu sysmem=%llu)",
+              (unsigned long long)ps.gmem_emitted, (unsigned long long)ps.sysmem_emitted);
+    }
+
+    // 6. A740 parity: GMEM 4x D32S8 stencil resolve works identically on A740 emitter.
+    {
+        std::vector<uint32_t> words;
+        const auto batch = make_ds_resolve_batch(
+            NM_RENDER_MODE_GMEM, 128, 128, 128, 128, 4, NM_FMT_DEPTH32_FLOAT_STENCIL8,
+            NM_STORE_ACTION_DONT_CARE, NM_STORE_ACTION_MULTISAMPLE_RESOLVE, false, true);
+        const NmEmitStatus st = emit(0x43050a01u, false, batch, &words);
+        CHECK(st == NM_EMIT_OK && !words.empty(), "A740 GMEM 4x D32S8 stencil resolve failed rc=%d [%s]",
+              int(st), nm_pm4_a740_last_error_detail());
+    }
+}
+
 // A8XX offsets of the LRZ registers (a6xx.xml, variants A8XX-), written out so the check does not use the packers.
 constexpr uint32_t kRegLrzCbCntl = 0x8101u, kRegLrzBase = 0x8104u, kRegLrzFcBase = 0x8106u, kRegLrzPitch = 0x8108u,
                    kRegLrzCntl2 = 0x810bu, kRegLrzDepthClear = 0x810du, kRegLrzDepthInfo = 0x810fu,
@@ -1474,6 +1807,7 @@ int main(int argc, char **argv) {
     test_fast_sync(fsync);
     test_stencil_state();
     test_packed_msaa_clear();
+    test_msaa_depth_stencil_resolve();
     test_lrz((on || comp_off) && !lrz_off);
     test_clear_area(on || comp_off, (on || comp_off) && !clear_off);
     test_gmem_scissor_clip((on || comp_off) && !clip_off);
